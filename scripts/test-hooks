@@ -269,11 +269,12 @@ scenario_missing_tool() {
 }
 
 survivors() { # processes still tied to the CI checkout or to a qualification
-    local p c
+    local p c cmd
     for p in /proc/[0-9]*; do
         c=$(readlink "$p/cwd" 2> /dev/null) || continue
         case $c in "$(ci_root)/checkout"*) echo "${p#/proc/} cwd=$c" ;; esac
-        if tr '\0' ' ' < "$p/cmdline" 2> /dev/null | grep -q 'validate qualify-one'; then echo "${p#/proc/} qualify-one"; fi
+        cmd=$(tr '\0' ' ' < "$p/cmdline" 2> /dev/null)
+        [[ $cmd == *"validate qualify-one"* ]] && echo "${p#/proc/} qualify-one"
     done
 }
 
@@ -403,8 +404,11 @@ FG
     for m in tree-fail dylib-default dylib-dev no-x11; do
         expect_fail "feature-graph: '$m' fails the stage" bash "$T/fg.sh" "$v" "$m"
     done
-    bash "$T/fg.sh" "$v" tree-fail 2>&1 | grep -q "failed (exit 101)" && ok "feature-graph: cargo tree failure is reported as a failure, not 'no dylib'" || bad "feature-graph: tree failure message"
-    bash "$T/fg.sh" "$v" dylib-dev 2>&1 | grep -q "bevy_dylib present" && ok "feature-graph: forbidden bevy_dylib reports its own message" || bad "feature-graph: dylib message"
+    local out
+    out=$(bash "$T/fg.sh" "$v" tree-fail 2>&1)   # captured, not piped into grep -q (SIGPIPE under pipefail)
+    [[ $out == *"failed (exit 101)"* ]] && ok "feature-graph: cargo tree failure is reported as a failure, not 'no dylib'" || bad "feature-graph: tree failure message"
+    out=$(bash "$T/fg.sh" "$v" dylib-dev 2>&1)
+    [[ $out == *"bevy_dylib present"* ]] && ok "feature-graph: forbidden bevy_dylib reports its own message" || bad "feature-graph: dylib message"
 }
 
 scenario_timeout() {

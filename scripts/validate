@@ -234,7 +234,7 @@ qualify_one() { # qualify_one SHA
     local flock_hash; flock_hash=$(sha256sum "$CHECKOUT/flake.lock" | cut -d' ' -f1)
     local key; key=$(printf '%s\n%s\n' "$ident" "$flock_hash" | sha256sum | cut -c1-16)
     local target="$CI_ROOT/target/$key"
-$1    printf '%s\n' "$key" > "$CI_ROOT/current-key"
+    printf '%s\n' "$key" > "$CI_ROOT/current-key"
 
     local stamp; stamp=$(date +%Y%m%dT%H%M%S)
     local logdir="$CI_ROOT/logs/$stamp-$short"
@@ -379,7 +379,7 @@ case $cmd in
         # qualification). --all is an explicit full purge, including the warm cache.
         init_ci_paths; acquire_lock
         mode=obsolete; apply=0
-        for a in "${2}"; do
+        for a in "${@:2}"; do
             case $a in --yes) apply=1 ;; --all) mode=all ;; *) die "cache-prune: unknown argument '$a'" ;; esac
         done
         current=$(cat "$CI_ROOT/current-key" 2> /dev/null || true)
