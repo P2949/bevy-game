@@ -22,8 +22,8 @@ inspection; **shell** = plain terminal; **nix sandbox** = `scripts/validate`.
 | bd5bfcd | `scripts/test-hooks concurrent` (exactly the two commits' receipts, exit=0, no overlap) | shell | PASS | `E/logs/hooks-run4-suite.log` |
 | bd5bfcd | `scripts/test-hooks setup` (exact LFS hook exempt; custom/chaining/commented hooks refused) | shell | PASS (12 checks) | `E/logs/hooks-run4-suite.log` |
 | bd5bfcd | `scripts/test-hooks lfs-asset-change` (asset changed while another commit is checked out) | shell | PASS (5 checks) | `E/logs/hooks-rerun-warm-timeout-lfs.log` |
-| (working tree, then final) | `scripts/test-hooks harness` (unknown scenario exits 2, nothing built) | shell | PASS (3 checks) | commit message / `E/logs/` |
-| bd5bfcd | `scripts/test-hooks` (all scenarios) | shell | PASS, in two runs: run 1 had 3 scenarios (warm, timeout, lfs-asset-change) fail because `cargo deny` could not resolve github.com during a transient DNS outage (fail-closed by design); those three were re-run and passed | `E/logs/hooks-run4-suite.log`, `E/logs/hooks-rerun-warm-timeout-lfs.log` |
+| b0a06b1 | `scripts/test-hooks harness` (unknown scenario exits 2, nothing built) | shell | PASS (3 checks) | `E/logs/hooks-final-clean-suite.log` |
+| b0a06b1 | `scripts/test-hooks` (all 23 scenarios, one run) | shell | PASS: 103 checks, 0 failures, `suite exit 0`. (An earlier run at `bd5bfcd` had warm/timeout/lfs-asset-change fail once because `cargo deny` could not resolve github.com during a transient DNS outage, fail-closed by design; they passed on re-run, `E/logs/hooks-run4-suite.log`) | `E/logs/hooks-final-clean-suite.log`, `hooks-final-clean-results.tsv` |
 | bd5bfcd | `BEVY_GAME_SMOKE=bogus bevy-game` and integration test `smoke_env` | shell | PASS (exit 2 before any window) | `cargo nextest run --features dev` (10 tests) |
 | bd5bfcd | `BEVY_GAME_SMOKE=1` (asserts forward travel > 0.5 and an `AudioPlayer` was spawned) | headless sway | PASS (dz=-3.89) | `E/logs/smoke-1.log` |
 | bd5bfcd | `BEVY_GAME_SMOKE=toggles` (asserts ui=on, gizmos=off, fps=off, graph=off) | headless sway | PASS | `E/logs/smoke-toggles.log`, `E/screens/tog_final.png` |
