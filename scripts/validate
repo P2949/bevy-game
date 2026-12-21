@@ -282,24 +282,27 @@ qualify_one() { # qualify_one SHA
     log "candidate $sha PASSED; receipt $logdir/receipt.txt (evidence only; the next push is validated again)"
 }
 
+# Process-group supervision state is global: the EXIT trap runs after qualify_many has returned.
+QM_PID=0
+QM_WD=0
+qm_kill_group() {
+    ((QM_PID > 0)) || return 0
+    kill -TERM -- "-$QM_PID" 2> /dev/null || true
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$QM_PID" 2> /dev/null || break; sleep 1; done
+    kill -KILL -- "-$QM_PID" 2> /dev/null || true
+}
+qm_on_exit() {
+    if ((QM_WD > 0)); then kill -TERM -- "-$QM_WD" 2> /dev/null || true; fi
+    qm_kill_group
+    cleanup_checkout
+}
+
 qualify_many() { # qualify_many SHA...
     init_ci_paths
     need git nix flock sha256sum realpath timeout date awk comm setsid
     acquire_lock
-    local pid=0 wd=0
-    kill_group() {
-        ((pid > 0)) || return 0
-        kill -TERM -- "-$pid" 2> /dev/null || true
-        local i
-        for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$pid" 2> /dev/null || break; sleep 1; done
-        kill -KILL -- "-$pid" 2> /dev/null || true
-    }
-    on_exit() {
-        if ((wd > 0)); then kill -TERM -- "-$wd" 2> /dev/null || true; fi
-        kill_group
-        cleanup_checkout
-    }
-    trap on_exit EXIT
+    trap qm_on_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
     local sha limit=${BEVY_CI_TIMEOUT:-14400} flag="$CI_ROOT/timed-out" rc
@@ -308,13 +311,13 @@ qualify_many() { # qualify_many SHA...
         # New session = own process group: env-key shell, checkout hydration and every stage
         # (nix, cargo, rustc, ...) are bounded and killable together.
         setsid bash "$0" qualify-one "$sha" &
-        pid=$!
+        QM_PID=$!
         # The watchdog is its own group too, so cancelling it never leaves a stray sleep behind.
-        setsid bash -c 'sleep "$1"; : > "$2"; kill -TERM -- "-$3" 2> /dev/null; sleep 15; kill -KILL -- "-$3" 2> /dev/null' _ "$limit" "$flag" "$pid" &
-        wd=$!
-        rc=0; wait "$pid" || rc=$?
-        kill -TERM -- "-$wd" 2> /dev/null || true; wait "$wd" 2> /dev/null || true; wd=0
-        kill_group; pid=0
+        setsid bash -c 'sleep "$1"; : > "$2"; kill -TERM -- "-$3" 2> /dev/null; sleep 15; kill -KILL -- "-$3" 2> /dev/null' _ "$limit" "$flag" "$QM_PID" &
+        QM_WD=$!
+        rc=0; wait "$QM_PID" || rc=$?
+        kill -TERM -- "-$QM_WD" 2> /dev/null || true; wait "$QM_WD" 2> /dev/null || true; QM_WD=0
+        qm_kill_group; QM_PID=0
         if [[ -e $flag ]]; then die "qualification of $sha exceeded BEVY_CI_TIMEOUT=${limit}s; its process group was killed"; fi
         ((rc == 0)) || exit "$rc"
     done
