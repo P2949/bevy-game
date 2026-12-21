@@ -104,7 +104,7 @@ boundary (`--no-verify` and edited hooks bypass it).
 * Persistent build cache: `~/Development/Bevy/.local-ci/<repo>-<hash>/target/<environment-key>`,
   keyed by toolchain/linker/native-library identity and `flake.lock`, never by commit. A
   per-repository `flock` serialises runs. Inspect: `scripts/validate cache-report`; prune
-  (explicit, user-controlled): `scripts/validate cache-prune --yes`.
+  (obsolete environment keys only; `--all` is a full purge): `scripts/validate cache-prune --yes`.
 * Qualification logs live under `.local-ci/<repo>-<hash>/logs/`; they are evidence, not a pass for
   the next push.
 * LFS: `.blend`, `.glb`, `.ogg`, `.wav`, `.flac`, `.png`, `.ktx2` go through Git LFS

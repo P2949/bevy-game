@@ -5,8 +5,10 @@
 #   scripts/validate full [REV]           qualify the exact commit REV (default HEAD) as a push would
 #   scripts/validate push-gate REMOTE URL < updates   pre-push entry point (reads Git's ref lines)
 #   scripts/validate cache-report         CI cache disk usage
-#   scripts/validate cache-prune [--yes]  remove CI target caches (explicit, user-controlled)
+#   scripts/validate cache-prune [--yes] [--all]  delete OBSOLETE environment-key targets (dry run
+#                                         without --yes); --all also purges the current warm key
 #   scripts/validate stages               INTERNAL: run candidate stages inside the nix shell
+#   scripts/validate qualify-one SHA      INTERNAL: one qualification, run in its own process group
 #
 # Candidate checks run the candidate's OWN scripts/validate and its OWN locked flake, from a
 # detached checkout, against a persistent target directory outside the checkout.
@@ -62,22 +64,33 @@ lfs_policy() {
     git lfs fsck --objects
 }
 
+tree_capture() { # tree_capture VAR cargo-tree-args...  (explicit exit status; no pipe to a short-circuiting grep)
+    local __var=$1 __out __rc=0
+    shift
+    __out=$(cargo tree "$@") || __rc=$?
+    ((__rc == 0)) || { echo "cargo tree $* failed (exit $__rc); refusing to treat that as 'no match'"; return 1; }
+    printf -v "$__var" '%s' "$__out"
+}
+# grep that always consumes all of its input (no -q), so there is no early close and no SIGPIPE.
+has() { grep -E -e "$1" <<< "$2" > /dev/null; }
+
 feature_graph() {
-    # Both Linux windowing backends must resolve for the game; release graph has no dylib.
-    local tree
-    tree=$(cargo tree --locked --target x86_64-unknown-linux-gnu -e features -i bevy_winit)
-    grep -q 'bevy_winit feature "wayland"' <<< "$tree" || { echo "wayland feature not resolved"; return 1; }
-    grep -q 'bevy_winit feature "x11"' <<< "$tree" || { echo "x11 feature not resolved"; return 1; }
-    if cargo tree --locked -e normal --prefix none | grep -q '^bevy_dylib'; then
+    # Both Linux windowing backends must resolve for the game; the default graph has no dylib.
+    local t_win t_def t_dev t_fast
+    tree_capture t_win --locked --target x86_64-unknown-linux-gnu -e features -i bevy_winit || return 1
+    has 'bevy_winit feature "wayland"' "$t_win" || { echo "wayland feature not resolved"; return 1; }
+    has 'bevy_winit feature "x11"' "$t_win" || { echo "x11 feature not resolved"; return 1; }
+    tree_capture t_def --locked -e normal --prefix none || return 1
+    if has '^bevy_dylib' "$t_def"; then
         echo "bevy_dylib present in the default/release graph"; return 1
     fi
-    if cargo tree --locked --features dev -e normal --prefix none | grep -q '^bevy_dylib'; then
+    tree_capture t_dev --locked --features dev -e normal --prefix none || return 1
+    if has '^bevy_dylib' "$t_dev"; then
         echo "bevy_dylib present with only --features dev (must be static)"; return 1
     fi
-    cargo tree --locked --features dev,fast-link -e normal --prefix none | grep -q '^bevy_dylib' \
-        || { echo "fast-link does not enable bevy_dylib"; return 1; }
-    cargo tree --locked --features dev -e normal --prefix none | grep -q '^bevy_inspector' \
-        || { echo "dev does not enable bevy_inspector"; return 1; }
+    has '^bevy_inspector' "$t_dev" || { echo "dev does not enable bevy_inspector"; return 1; }
+    tree_capture t_fast --locked --features dev,fast-link -e normal --prefix none || return 1
+    has '^bevy_dylib' "$t_fast" || { echo "fast-link does not enable bevy_dylib"; return 1; }
     echo "feature graph ok"
 }
 
@@ -146,11 +159,14 @@ init_ci_paths() {
 }
 
 acquire_lock() {
+    local wait=${BEVY_CI_LOCK_TIMEOUT:-1800}
     exec 9> "$CI_ROOT/lock"
-    if ! flock -w "${BEVY_CI_LOCK_TIMEOUT:-3600}" 9; then
-        die "another validation holds $CI_ROOT/lock (timed out after ${BEVY_CI_LOCK_TIMEOUT:-3600}s)"
+    if ! flock -n 9; then
+        log "waiting up to ${wait}s for another validation ($(cat "$CI_ROOT/lock.info" 2> /dev/null || echo 'holder unknown')) to release $CI_ROOT/lock"
+        flock -w "$wait" 9 || die "another validation still holds $CI_ROOT/lock after ${wait}s (BEVY_CI_LOCK_TIMEOUT)"
     fi
-    # Lock stays held until this process exits (fd 9 closes), covering qualification and cleanup.
+    printf 'pid %s since %s\n' "$$" "$(date -Is)" > "$CI_ROOT/lock.info"
+    # Lock stays held until this process and every process in its group exit (fd 9 is inherited).
 }
 
 owner_file() { echo "$CI_ROOT/owner"; }
@@ -218,7 +234,7 @@ qualify_one() { # qualify_one SHA
     local flock_hash; flock_hash=$(sha256sum "$CHECKOUT/flake.lock" | cut -d' ' -f1)
     local key; key=$(printf '%s\n%s\n' "$ident" "$flock_hash" | sha256sum | cut -c1-16)
     local target="$CI_ROOT/target/$key"
-    mkdir -p -m 700 "$target"
+$1    printf '%s\n' "$key" > "$CI_ROOT/current-key"
 
     local stamp; stamp=$(date +%Y%m%dT%H%M%S)
     local logdir="$CI_ROOT/logs/$stamp-$short"
@@ -230,20 +246,24 @@ qualify_one() { # qualify_one SHA
         echo "environment key=$key"
         echo "CARGO_TARGET_DIR=$target"
         echo "$ident"
+        # Proof that LFS content was hydrated from THIS commit, not from whatever is checked out.
+        echo "lfs content (sha256  path):"
+        local lf
+        while IFS= read -r lf; do [[ -n $lf ]] && (cd "$CHECKOUT" && sha256sum -- "$lf"); done < <(gitc lfs ls-files --name-only)
         echo "started=$(date -Is)"
     } > "$logdir/receipt.txt"
     log "qualifying $sha (env key $key, target $target, logs $logdir)"
 
     local rc=0
     # CARGO_TARGET_DIR is passed as a command prefix so the shell hook cannot replace it.
-    timeout --foreground "${BEVY_CI_TIMEOUT:-14400}" \
-        bash -c 'cd "$1" && shift && exec "$@"' _ "$CHECKOUT" \
-        env "${GIT_ENV_UNSET[@]}" nix develop "${NIX_DEVELOP_ARGS[@]}" "$ref" --ignore-environment \
+    # The whole of qualify_one runs in its own process group (see qualify_many), which is what
+    # the timeout and signal handling kill.
+    ( cd "$CHECKOUT" && exec env "${GIT_ENV_UNSET[@]}" nix develop "${NIX_DEVELOP_ARGS[@]}" "$ref" --ignore-environment \
             -k HOME -k USER -k LOGNAME -k TMPDIR -k LANG -k TERM -k SSL_CERT_FILE -k NIX_SSL_CERT_FILE \
             --command env "CARGO_TARGET_DIR=$target" "BEVY_CI_LOG_DIR=$logdir" "BEVY_CI_ROOT_DIR=$CI_ROOT" \
                 "CARGO_TERM_VERBOSE=true" \
                 "BEVY_CI_DYNAMIC_BUILD=${BEVY_CI_DYNAMIC_BUILD:-0}" \
-                bash "$CHECKOUT/scripts/validate" stages > "$logdir/run.log" 2>&1 || rc=$?
+                $1 ) || rc=$?
     local fresh compiled
     fresh=$(grep -c '^ *Fresh ' "$logdir/run.log" || true)
     compiled=$(grep -c '^ *Compiling ' "$logdir/run.log" || true)
@@ -264,13 +284,40 @@ qualify_one() { # qualify_one SHA
 
 qualify_many() { # qualify_many SHA...
     init_ci_paths
-    need git nix flock sha256sum realpath timeout date awk comm
+    need git nix flock sha256sum realpath timeout date awk comm setsid
     acquire_lock
-    trap cleanup_checkout EXIT
+    local pid=0 wd=0
+    kill_group() {
+        ((pid > 0)) || return 0
+        kill -TERM -- "-$pid" 2> /dev/null || true
+        local i
+        for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$pid" 2> /dev/null || break; sleep 1; done
+        kill -KILL -- "-$pid" 2> /dev/null || true
+    }
+    on_exit() {
+        if ((wd > 0)); then kill -TERM -- "-$wd" 2> /dev/null || true; fi
+        kill_group
+        cleanup_checkout
+    }
+    trap on_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    local sha
-    for sha in "$@"; do qualify_one "$sha"; done
+    local sha limit=${BEVY_CI_TIMEOUT:-14400} flag="$CI_ROOT/timed-out" rc
+    for sha in "$@"; do
+        rm -f -- "$flag"
+        # New session = own process group: env-key shell, checkout hydration and every stage
+        # (nix, cargo, rustc, ...) are bounded and killable together.
+        setsid bash "$0" qualify-one "$sha" &
+        pid=$!
+        # The watchdog is its own group too, so cancelling it never leaves a stray sleep behind.
+        setsid bash -c 'sleep "$1"; : > "$2"; kill -TERM -- "-$3" 2> /dev/null; sleep 15; kill -KILL -- "-$3" 2> /dev/null' _ "$limit" "$flag" "$pid" &
+        wd=$!
+        rc=0; wait "$pid" || rc=$?
+        kill -TERM -- "-$wd" 2> /dev/null || true; wait "$wd" 2> /dev/null || true; wd=0
+        kill_group; pid=0
+        if [[ -e $flag ]]; then die "qualification of $sha exceeded BEVY_CI_TIMEOUT=${limit}s; its process group was killed"; fi
+        ((rc == 0)) || exit "$rc"
+    done
 }
 
 # Parse Git's pre-push ref lines from stdin (a file). Prints deduplicated commit ids, one per line.
@@ -293,8 +340,16 @@ parse_push_tips() {
     done
 }
 
+[[ ${BEVY_VALIDATE_LIB:-0} == 1 ]] && return 0   # sourced by scripts/test-hooks for unit-level tests
+
 cmd=${1:-}
 case $cmd in
+    qualify-one)
+        # INTERNAL: runs as the leader of its own process group, started by qualify_many.
+        init_ci_paths
+        need git nix sha256sum realpath date awk comm
+        qualify_one "$2"
+        ;;
     stages) run_stages ;;
     fast-inner) run_fast ;;
     fast)
@@ -320,13 +375,29 @@ case $cmd in
         echo "ci root: $CI_ROOT"; du -sh "$CI_ROOT" 2> /dev/null
         ;;
     cache-prune)
+        # Default: delete only OBSOLETE environment keys (everything but the key of the most recent
+        # qualification). --all is an explicit full purge, including the warm cache.
         init_ci_paths; acquire_lock
-        if [[ ${2:-} == --yes ]]; then
-            rm -rf -- "${CI_ROOT:?}/target"; echo "removed $CI_ROOT/target"
+        mode=obsolete; apply=0
+        for a in "${2}"; do
+            case $a in --yes) apply=1 ;; --all) mode=all ;; *) die "cache-prune: unknown argument '$a'" ;; esac
+        done
+        current=$(cat "$CI_ROOT/current-key" 2> /dev/null || true)
+        if [[ $mode == obsolete && -z $current ]]; then
+            die "no current environment key recorded yet (run a qualification first); use --all to purge everything"
+        fi
+        shopt -s nullglob
+        victims=()
+        for d in "$CI_ROOT"/target/*; do
+            [[ $mode == all || $(basename -- "$d") != "$current" ]] && victims+=("$d")
+        done
+        if ((${#victims[@]} == 0)); then echo "nothing to prune (current key: ${current:-none})"; exit 0; fi
+        du -sh "${victims[@]}"
+        if ((apply)); then
+            rm -rf -- "${victims[@]}"; echo "removed ${#victims[@]} target dir(s); kept current key ${current:-none}"
         else
-            du -sh "$CI_ROOT"/target/* 2> /dev/null || true
-            echo "dry run; pass --yes to delete $CI_ROOT/target"
+            echo "dry run; pass --yes to delete the above (current key kept: ${current:-none}; --all purges it too)"
         fi
         ;;
-    *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,14p' "$0" >&2; exit 2 ;;
 esac

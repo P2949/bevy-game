@@ -33,13 +33,19 @@ fi
 # Unrelated hooks in .git/hooks stop running once hooksPath is set: report, never delete.
 hooks_dir=$(git rev-parse --git-path hooks)
 conflicts=()
+# The only hooks treated as superseded are the ones `git lfs install` itself generates, matched
+# byte for byte against what the installed git-lfs writes into a scratch repository. Any other
+# hook (even one that merely mentions or chains to LFS) is reported and refused.
+canon=$(mktemp -d)
+trap 'rm -rf -- "$canon"' EXIT
+git init -q "$canon" && (cd "$canon" && git lfs install --local > /dev/null 2>&1) || die "could not generate the reference Git LFS hooks"
 if [[ -d $hooks_dir ]]; then
     for f in "$hooks_dir"/*; do
         [[ -e $f ]] || continue
         name=$(basename -- "$f")
         [[ $name == *.sample ]] && continue
-        # LFS-generated hooks are superseded by the composite hooks in .githooks.
-        if grep -q 'git[ -]lfs' -- "$f" 2> /dev/null; then continue; fi
+        # Byte-identical Git LFS-generated hooks are superseded by the composite hooks in .githooks.
+        if [[ -f $canon/.git/hooks/$name ]] && cmp -s -- "$f" "$canon/.git/hooks/$name"; then continue; fi
         [[ -e .githooks/$name ]] && { conflicts+=("$name (also defined in .githooks)"); continue; }
         conflicts+=("$name")
     done
