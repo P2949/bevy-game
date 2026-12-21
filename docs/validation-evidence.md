@@ -83,6 +83,11 @@ switch; this work did not touch it, and `origin/main` now needs that branch merg
 | bd5bfcd | `mangohud --version` | shell | PASS (0.8.3) | transcript |
 | bd5bfcd | `mangohud target/debug/bevy-game` | headless sway, Wayland and X11 | FAIL: the wrapper (LD_PRELOAD shim) segfaults the game ("dumped core"); not investigated further. Without MangoHud the game exits 0 | `E/logs/mangohud-run.log`, `mh-x11.log` |
 | bd5bfcd | `MANGOHUD=1` Vulkan layer only (no wrapper) | headless sway, X11 | game exit 0, MangoHud initialised; overlay and CSV log not verified | `E/logs/mh-layer.log`, `mh-gdb.log` |
+| bd5bfcd | `LD_PRELOAD=libMangoHud_shim.so` only (no `MANGOHUD=1`) | headless sway, X11 | PASS: game exit 0, so the shim alone does not crash; the wrapper crash needs the wrapper's extra env (MANGOHUD=1, XDG_DATA_DIRS); root cause not isolated | `E/logs/mh-shim.log` |
+| b2e8761 | `MANGOHUD=1 MANGOHUD_CONFIG=fps,frametime,cpu_stats` game with `BEVY_GAME_SMOKE=toggles BEVY_GAME_SMOKE_KEEP=1`, grim screenshot mid-run | headless sway, X11 (not the live seat) | PASS (layer route): overlay renders (GPU/CPU/VULKAN, 62 FPS, frametime graph). The `mangohud` wrapper command itself stays FAIL above | `E/logs/mh-overlay.png`, `E/logs/mh-layer2.log` |
+| b2e8761 | `BEVY_CI_DYNAMIC_BUILD=1 ./scripts/validate full b2e8761` | terminal | PASS (build-dynamic 3.7 s, cached) | `E/receipts/game-dynamic-full-b2e8761/` |
+| b2e8761 | `git push` pre-push gate (`validate push-gate`) | terminal | PASS (`faacf56..b2e8761`) | `E/receipts/game-push-gate-b2e8761/` |
+| NixosConf 81aecdf (deploy branch) | `./scripts/validate affected` | terminal | NOT COMPLETED when written (still in fast stage); `fast` + desktop-evaluation passed earlier. Not claimed as PASS | `/etc/nixos/.git/worktrees/nixosconf-bevy-deploy/local-validation/` |
 | n/a | Zed 1.22.0 (unstable) rather than 1.25.3 (stable) | n/a | OWNER-ACCEPTED EXCEPTION (the plan states it) | PLAN.md section 1 |
 
 ## Manual-only (not performed by the agent)
