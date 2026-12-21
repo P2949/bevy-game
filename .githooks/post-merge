@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Keep Git LFS's post-merge behaviour when core.hooksPath bypasses .git/hooks.
+command -v git-lfs > /dev/null 2>&1 || { echo "git-lfs missing; cannot run post-merge hook" >&2; exit 2; }
+exec git lfs post-merge "$@"

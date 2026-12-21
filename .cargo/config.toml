@@ -1,0 +1,16 @@
+# Linker for Linux: Clang driver with LLD. The Nix shell additionally exports
+# CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS (which Cargo prefers over the rustflags
+# key below) to add an RPATH to the Nix runtime libraries; the values here make the
+# intent explicit and keep a bare `cargo` outside the shell failing at link time, not silently.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[alias]
+# Everyday fast iteration: dynamic Bevy + dev tools.
+dev = "run --locked --features dev,fast-link"
+# Static debugger / capture / diagnostics build+run (no dylib).
+dev-static = "run --locked --features dev"
+dev-build = "build --locked --features dev"
+rel = "build --locked --release"
+prof = "build --locked --profile profiling"

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Composite pre-push hook: local validation of the exact commits being pushed, THEN Git LFS.
+# This is a workflow guard, not a security boundary (--no-verify, edited hooks and forged logs
+# all bypass it). There is deliberately no skip switch and no GIT_LFS_SKIP_PUSH use.
+#
+# Git passes "<remote-name> <remote-url>" as arguments and ref updates on stdin:
+#   <local ref> SP <local oid> SP <remote ref> SP <remote oid> LF
+# stdin is buffered byte-for-byte in a private file (never held in a shell variable, which
+# would strip the trailing newline) so the validator and Git LFS each read the same bytes.
+set -u
+umask 077
+updates=$(mktemp "${TMPDIR:-/tmp}/bevy-game-pre-push.XXXXXX") || exit 1
+trap 'rm -f -- "$updates"' EXIT
+cat > "$updates" || exit 1
+
+hook_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+
+# 1. Validate every pushed tip. A failure here must prevent LFS from uploading anything.
+"$hook_dir/../scripts/validate" push-gate "$@" < "$updates" || {
+    echo "pre-push: local validation failed; push aborted before any Git LFS upload." >&2
+    exit 1
+}
+
+# 2. Only after success: Git LFS with the same arguments and a fresh read of the same bytes,
+#    from the original repository context (not a detached candidate checkout).
+if command -v git-lfs > /dev/null 2>&1; then
+    git lfs pre-push "$@" < "$updates" || exit 1
+else
+    echo "pre-push: git-lfs is not installed; refusing to push without it." >&2
+    exit 1
+fi

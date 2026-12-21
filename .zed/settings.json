@@ -1,0 +1,36 @@
+{
+  "format_on_save": "on",
+  "inlay_hints": {
+    "enabled": true,
+    "show_type_hints": true,
+    "show_parameter_hints": true
+  },
+  "languages": {
+    "Rust": {
+      "format_on_save": "on",
+      "formatter": {
+        "external": {
+          "command": "rustfmt",
+          "arguments": ["--edition", "2024", "--emit", "stdout"]
+        }
+      }
+    }
+  },
+  "lsp": {
+    "rust-analyzer": {
+      "binary": { "ignore_system_version": false },
+      "initialization_options": {
+        "cargo": {
+          "features": ["dev", "fast-link"],
+          "extraArgs": ["--locked"]
+        },
+        "check": {
+          "command": "check",
+          "features": ["dev", "fast-link"],
+          "extraArgs": ["--locked"]
+        },
+        "checkOnSave": true
+      }
+    }
+  }
+}

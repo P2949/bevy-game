@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Install repo-local validation hooks. Idempotent; never touches global Git configuration.
+#   scripts/setup-local-validation          install/verify
+#   scripts/setup-local-validation --check  verify only (non-zero if not installed)
+set -euo pipefail
+
+check_only=0
+[[ ${1:-} == --check ]] && check_only=1
+
+die() { echo "setup-local-validation: $*" >&2; exit 1; }
+
+for tool in git git-lfs nix flock sha256sum mktemp realpath timeout; do
+    command -v "$tool" > /dev/null 2>&1 || die "required tool missing from PATH: $tool"
+done
+git lfs version > /dev/null 2>&1 || die "'git lfs' does not run"
+
+top=$(git rev-parse --show-toplevel) || die "not inside a Git work tree"
+cd "$top"
+for hook in .githooks/pre-push scripts/validate; do
+    [[ -x $hook ]] || die "$hook is missing or not executable"
+done
+
+# core.hooksPath: install deliberately, report conflicts instead of overriding.
+current=$(git config --local --get core.hooksPath || true)
+global=$(git config --global --get core.hooksPath || true)
+if [[ -n $current && $current != .githooks ]]; then
+    die "core.hooksPath is already '$current' in this repository; resolve it manually (expected .githooks)"
+fi
+if [[ -z $current && -n $global ]]; then
+    die "a global core.hooksPath ('$global') is set; this script never edits global Git config. Set the local value deliberately after reviewing: git config --local core.hooksPath .githooks"
+fi
+
+# Unrelated hooks in .git/hooks stop running once hooksPath is set: report, never delete.
+hooks_dir=$(git rev-parse --git-path hooks)
+conflicts=()
+if [[ -d $hooks_dir ]]; then
+    for f in "$hooks_dir"/*; do
+        [[ -e $f ]] || continue
+        name=$(basename -- "$f")
+        [[ $name == *.sample ]] && continue
+        # LFS-generated hooks are superseded by the composite hooks in .githooks.
+        if grep -q 'git[ -]lfs' -- "$f" 2> /dev/null; then continue; fi
+        [[ -e .githooks/$name ]] && { conflicts+=("$name (also defined in .githooks)"); continue; }
+        conflicts+=("$name")
+    done
+fi
+if ((${#conflicts[@]})) && [[ $current != .githooks ]]; then
+    printf 'setup-local-validation: unrelated hooks in %s would be bypassed by core.hooksPath:\n' "$hooks_dir" >&2
+    printf '  %s\n' "${conflicts[@]}" >&2
+    die "move them into .githooks deliberately, then rerun"
+fi
+
+if ((check_only)); then
+    [[ $current == .githooks ]] || die "core.hooksPath is not set to .githooks"
+else
+    [[ $current == .githooks ]] || git config --local core.hooksPath .githooks
+    # Filters only (no hooks): the composite hooks in .githooks chain to Git LFS themselves.
+    git lfs install --local --skip-repo > /dev/null
+fi
+[[ $(git config --local --get filter.lfs.clean || true) == "git-lfs clean -- %f" ]] \
+    || die "Git LFS filters are not configured locally (run without --check)"
+[[ $(git config --local --get core.hooksPath) == .githooks ]] || die "core.hooksPath not set"
+echo "local validation installed: core.hooksPath=.githooks, LFS filters configured locally"

@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# Local validation for this repository. No hosted CI, no remote builders, no remote execution.
+#
+#   scripts/validate fast                 quick feedback on the CURRENT working tree (no receipt)
+#   scripts/validate full [REV]           qualify the exact commit REV (default HEAD) as a push would
+#   scripts/validate push-gate REMOTE URL < updates   pre-push entry point (reads Git's ref lines)
+#   scripts/validate cache-report         CI cache disk usage
+#   scripts/validate cache-prune [--yes]  remove CI target caches (explicit, user-controlled)
+#   scripts/validate stages               INTERNAL: run candidate stages inside the nix shell
+#
+# Candidate checks run the candidate's OWN scripts/validate and its OWN locked flake, from a
+# detached checkout, against a persistent target directory outside the checkout.
+set -euo pipefail
+umask 077
+
+die() { echo "validate: $*" >&2; exit 1; }
+log() { echo "validate: $*" >&2; }
+
+GIT_ENV_UNSET=(-u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_OBJECT_DIRECTORY
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_QUARANTINE_PATH)
+LFS_POINTER_MAGIC='version https://git-lfs.github.com/spec/v1'
+
+# --------------------------------------------------------------------------------------------
+# stages (candidate-owned; runs INSIDE `nix develop` with CARGO_TARGET_DIR set by the driver)
+# --------------------------------------------------------------------------------------------
+stage_log_dir=${BEVY_CI_LOG_DIR:-}
+stage() { # stage NAME CMD...
+    local name=$1; shift
+    local t0 t1 rc=0
+    t0=$(date +%s.%N)
+    echo "== stage: $name" >&2
+    if [[ -n $stage_log_dir ]]; then
+        "$@" > >(tee "$stage_log_dir/$name.log") 2>&1 || rc=$?
+    else
+        "$@" || rc=$?
+    fi
+    t1=$(date +%s.%N)
+    local secs; secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}')
+    if [[ -n $stage_log_dir ]]; then
+        printf '%s\t%s\t%s\n' "$name" "$([[ $rc == 0 ]] && echo PASS || echo FAIL)" "$secs" >> "$stage_log_dir/stages.tsv"
+    fi
+    echo "== stage: $name -> $([[ $rc == 0 ]] && echo PASS || echo "FAIL ($rc)") in ${secs}s" >&2
+    return $rc
+}
+
+lfs_policy() {
+    # Every tracked file matching an LFS pattern must be stored as an LFS pointer in the commit,
+    # and no tracked asset may be an unhydrated pointer in the working tree.
+    local want have missing
+    want=$(git ls-files -z -- '*.blend' '*.glb' '*.ogg' '*.wav' '*.flac' '*.png' '*.ktx2' | tr '\0' '\n' | sort)
+    have=$(git lfs ls-files --name-only | sort)
+    missing=$(comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$have"))
+    [[ -z $missing ]] || { echo "binary assets not stored via LFS:"; echo "$missing"; return 1; }
+    local f bad=0
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        if [[ ! -e $f ]] || head -c 64 -- "$f" | grep -q "^version https://git-lfs"; then
+            echo "unhydrated or missing LFS object: $f"; bad=1
+        fi
+    done <<< "$have"
+    ((bad == 0)) || return 1
+    git lfs fsck --objects
+}
+
+feature_graph() {
+    # Both Linux windowing backends must resolve for the game; release graph has no dylib.
+    local tree
+    tree=$(cargo tree --locked --target x86_64-unknown-linux-gnu -e features -i bevy_winit)
+    grep -q 'bevy_winit feature "wayland"' <<< "$tree" || { echo "wayland feature not resolved"; return 1; }
+    grep -q 'bevy_winit feature "x11"' <<< "$tree" || { echo "x11 feature not resolved"; return 1; }
+    if cargo tree --locked -e normal --prefix none | grep -q '^bevy_dylib'; then
+        echo "bevy_dylib present in the default/release graph"; return 1
+    fi
+    if cargo tree --locked --features dev -e normal --prefix none | grep -q '^bevy_dylib'; then
+        echo "bevy_dylib present with only --features dev (must be static)"; return 1
+    fi
+    cargo tree --locked --features dev,fast-link -e normal --prefix none | grep -q '^bevy_dylib' \
+        || { echo "fast-link does not enable bevy_dylib"; return 1; }
+    cargo tree --locked --features dev -e normal --prefix none | grep -q '^bevy_inspector' \
+        || { echo "dev does not enable bevy_inspector"; return 1; }
+    echo "feature graph ok"
+}
+
+deny_check() {
+    # Advisory DB refresh policy: `cargo deny check` fetches the DB itself on every run; if the
+    # refresh fails (offline), the stage FAILS rather than passing on stale data. --locked
+    # guarantees Cargo.lock is not modified.
+    cargo deny --locked check
+}
+
+run_stages() {
+    [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR == /* ]] || die "CARGO_TARGET_DIR must be absolute (set by the driver)"
+    local effective
+    effective=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -r .target_directory)
+    [[ $effective == "$CARGO_TARGET_DIR" ]] || die "effective target_directory '$effective' != '$CARGO_TARGET_DIR'"
+    export CARGO_TERM_COLOR=never CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-}
+    local status_before; status_before=$(git status --porcelain --untracked-files=all)
+    [[ -z $status_before ]] || die "candidate checkout is not clean"
+
+    stage fmt cargo fmt --all -- --check
+    stage lfs-policy lfs_policy
+    stage feature-graph feature_graph
+    stage check-default cargo check --locked --all-targets
+    stage check-dev cargo check --locked --all-targets --features dev
+    stage check-dev-fast-link cargo check --locked --all-targets --features dev,fast-link
+    stage check-release cargo check --locked --release
+    stage clippy-default cargo clippy --locked --all-targets -- -D warnings
+    stage clippy-dev cargo clippy --locked --all-targets --features dev -- -D warnings
+    stage nextest-default cargo nextest run --locked
+    stage nextest-dev cargo nextest run --locked --features dev
+    stage doctest-default cargo test --locked --doc
+    stage doctest-dev cargo test --locked --doc --features dev
+    stage deny deny_check
+    if [[ ${BEVY_CI_DYNAMIC_BUILD:-0} == 1 ]]; then
+        stage build-dynamic cargo build --locked --features dev,fast-link
+    fi
+    [[ -z $(git status --porcelain --untracked-files=all) ]] || die "validation modified tracked or untracked files"
+    echo "ALL STAGES PASSED"
+}
+
+run_fast() {
+    # Developer feedback on the working tree; NOT a push receipt.
+    cargo fmt --all -- --check
+    cargo check --locked --all-targets --features dev,fast-link
+    cargo nextest run --locked
+    echo "fast OK (working tree; not a qualification)"
+}
+
+# --------------------------------------------------------------------------------------------
+# driver (orchestration)
+# --------------------------------------------------------------------------------------------
+need() { local t; for t in "$@"; do command -v "$t" > /dev/null 2>&1 || die "required tool missing: $t"; done; }
+
+gitm() { env "${GIT_ENV_UNSET[@]}" git --git-dir="$COMMON" "$@"; }
+gitc() { env "${GIT_ENV_UNSET[@]}" git -C "$CHECKOUT" "$@"; }
+
+init_ci_paths() {
+    COMMON=$(env "${GIT_ENV_UNSET[@]}" git rev-parse --path-format=absolute --git-common-dir) || die "not in a Git repository"
+    COMMON=$(realpath -- "$COMMON")
+    local hash; hash=$(printf '%s' "$COMMON" | sha256sum | cut -c1-16)
+    local name; name=$(basename -- "$(dirname -- "$COMMON")")
+    [[ $(basename -- "$COMMON") == .git ]] || name=$(basename -- "$COMMON" .git)
+    CI_ROOT=${BEVY_CI_BASE:-$HOME/Development/Bevy/.local-ci}/$name-$hash
+    CHECKOUT=$CI_ROOT/checkout
+    mkdir -p -m 700 "$CI_ROOT"
+}
+
+acquire_lock() {
+    exec 9> "$CI_ROOT/lock"
+    if ! flock -w "${BEVY_CI_LOCK_TIMEOUT:-3600}" 9; then
+        die "another validation holds $CI_ROOT/lock (timed out after ${BEVY_CI_LOCK_TIMEOUT:-3600}s)"
+    fi
+    # Lock stays held until this process exits (fd 9 closes), covering qualification and cleanup.
+}
+
+owner_file() { echo "$CI_ROOT/owner"; }
+
+checkout_is_ours() {
+    [[ -f $(owner_file) ]] || return 1
+    [[ $(cat "$(owner_file)") == "$COMMON" ]] || return 1
+    [[ -f $CHECKOUT/.git ]] || return 1
+    local gd; gd=$(sed -n 's/^gitdir: //p' "$CHECKOUT/.git")
+    [[ $gd == "$COMMON"/worktrees/* ]]
+}
+
+prepare_checkout() { # prepare_checkout SHA
+    local sha=$1
+    if [[ -e $CHECKOUT || -L $CHECKOUT ]]; then
+        checkout_is_ours || die "refusing to reuse $CHECKOUT: it is not a CI-owned worktree of this repository (nothing deleted)"
+        gitc reset --hard -q
+        gitc clean -ffdxq
+        GIT_LFS_SKIP_SMUDGE=1 gitc checkout --detach -q "$sha"
+    else
+        printf '%s' "$COMMON" > "$(owner_file)"
+        gitm worktree prune
+        GIT_LFS_SKIP_SMUDGE=1 gitm worktree add --detach -q "$CHECKOUT" "$sha"
+    fi
+    # Hydrate LFS content explicitly from the shared LOCAL object store (no network fetch).
+    gitc lfs checkout > /dev/null
+    [[ $(gitc rev-parse HEAD) == "$sha" ]] || die "candidate HEAD mismatch"
+    [[ -z $(gitc status --porcelain --untracked-files=all) ]] || die "candidate checkout is dirty after LFS hydration (missing LFS objects?)"
+    local f
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        if head -c 64 -- "$CHECKOUT/$f" | grep -q "^$LFS_POINTER_MAGIC"; then
+            die "LFS object for '$f' is missing locally (still a pointer); cannot qualify $sha"
+        fi
+    done < <(gitc lfs ls-files --name-only)
+}
+
+cleanup_checkout() {
+    if [[ -e $CHECKOUT ]] && checkout_is_ours; then
+        gitm worktree remove --force "$CHECKOUT" 2> /dev/null || true
+        gitm worktree prune
+    fi
+}
+
+NIX_DEVELOP_ARGS=(--no-update-lock-file --no-write-lock-file --builders "")
+nixdev() { # nixdev FLAKE_REF CMD...  (clean environment; the driver sets what the shell must not replace)
+    local ref=$1; shift
+    env "${GIT_ENV_UNSET[@]}" nix develop "${NIX_DEVELOP_ARGS[@]}" "$ref" --ignore-environment \
+        -k HOME -k USER -k LOGNAME -k TMPDIR -k LANG -k TERM -k SSL_CERT_FILE -k NIX_SSL_CERT_FILE \
+        --command "$@"
+}
+
+qualify_one() { # qualify_one SHA
+    local sha=$1 short; short=${1:0:12}
+    prepare_checkout "$sha"
+    [[ -f $CHECKOUT/flake.lock && -f $CHECKOUT/Cargo.lock ]] || die "candidate lacks flake.lock or Cargo.lock"
+    local ref="path:$CHECKOUT"
+
+    # Environment identity: toolchain/linker/native-library identities + flake.lock, NOT the commit.
+    local ident
+    ident=$(nixdev "$ref" bash -c '
+        rustc -Vv; cargo -V; clang --version | head -1; ld.lld --version | head -1
+        printf "%s\n" "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS" "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"') \
+        || die "could not enter the candidate's locked nix shell"
+    local flock_hash; flock_hash=$(sha256sum "$CHECKOUT/flake.lock" | cut -d' ' -f1)
+    local key; key=$(printf '%s\n%s\n' "$ident" "$flock_hash" | sha256sum | cut -c1-16)
+    local target="$CI_ROOT/target/$key"
+    mkdir -p -m 700 "$target"
+
+    local stamp; stamp=$(date +%Y%m%dT%H%M%S)
+    local logdir="$CI_ROOT/logs/$stamp-$short"
+    mkdir -p -m 700 "$logdir"
+    {
+        echo "candidate=$sha"
+        echo "flake.lock sha256=$flock_hash"
+        echo "Cargo.lock sha256=$(sha256sum "$CHECKOUT/Cargo.lock" | cut -d' ' -f1)"
+        echo "environment key=$key"
+        echo "CARGO_TARGET_DIR=$target"
+        echo "$ident"
+        echo "started=$(date -Is)"
+    } > "$logdir/receipt.txt"
+    log "qualifying $sha (env key $key, target $target, logs $logdir)"
+
+    local rc=0
+    # CARGO_TARGET_DIR is passed as a command prefix so the shell hook cannot replace it.
+    timeout --foreground "${BEVY_CI_TIMEOUT:-14400}" \
+        bash -c 'cd "$1" && shift && exec "$@"' _ "$CHECKOUT" \
+        env "${GIT_ENV_UNSET[@]}" nix develop "${NIX_DEVELOP_ARGS[@]}" "$ref" --ignore-environment \
+            -k HOME -k USER -k LOGNAME -k TMPDIR -k LANG -k TERM -k SSL_CERT_FILE -k NIX_SSL_CERT_FILE \
+            --command env "CARGO_TARGET_DIR=$target" "BEVY_CI_LOG_DIR=$logdir" "BEVY_CI_ROOT_DIR=$CI_ROOT" \
+                "CARGO_TERM_VERBOSE=true" \
+                "BEVY_CI_DYNAMIC_BUILD=${BEVY_CI_DYNAMIC_BUILD:-0}" \
+                bash "$CHECKOUT/scripts/validate" stages > "$logdir/run.log" 2>&1 || rc=$?
+    local fresh compiled
+    fresh=$(grep -c '^ *Fresh ' "$logdir/run.log" || true)
+    compiled=$(grep -c '^ *Compiling ' "$logdir/run.log" || true)
+    {
+        echo "finished=$(date -Is) exit=$rc"
+        echo "cargo units Fresh=$fresh Compiling=$compiled"
+        echo "target disk usage: $(du -sh "$target" | cut -f1)"
+        [[ -f $logdir/stages.tsv ]] && { echo "stages (name status seconds):"; cat "$logdir/stages.tsv"; }
+    } >> "$logdir/receipt.txt"
+    if [[ $rc != 0 ]]; then
+        tail -n 40 "$logdir/run.log" >&2 || true
+        die "candidate $sha FAILED validation (exit $rc); evidence: $logdir"
+    fi
+    [[ $(gitc rev-parse HEAD) == "$sha" && -z $(gitc status --porcelain --untracked-files=all) ]] \
+        || die "candidate changed during validation"
+    log "candidate $sha PASSED; receipt $logdir/receipt.txt (evidence only; the next push is validated again)"
+}
+
+qualify_many() { # qualify_many SHA...
+    init_ci_paths
+    need git nix flock sha256sum realpath timeout date awk comm
+    acquire_lock
+    trap cleanup_checkout EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    local sha
+    for sha in "$@"; do qualify_one "$sha"; done
+}
+
+# Parse Git's pre-push ref lines from stdin (a file). Prints deduplicated commit ids, one per line.
+parse_push_tips() {
+    local fmt fmt_len; fmt=$(env "${GIT_ENV_UNSET[@]}" git rev-parse --show-object-format)
+    [[ $fmt == sha256 ]] && fmt_len=64 || fmt_len=40
+    local lref loid rref roid extra line_no=0 zeros commit seen=" "
+    zeros=$(printf '0%.0s' $(seq 1 "$fmt_len"))
+    while IFS=' ' read -r lref loid rref roid extra || [[ -n ${lref:-} ]]; do
+        line_no=$((line_no + 1))
+        [[ -z ${lref:-}${loid:-} ]] && continue
+        [[ -z ${extra:-} && -n ${roid:-} ]] || die "malformed ref update on line $line_no"
+        [[ $loid =~ ^[0-9a-f]+$ && ${#loid} -eq $fmt_len ]] || die "line $line_no: local object id '$loid' is not a valid $fmt id"
+        [[ $loid == "$zeros" ]] && continue   # deletion: nothing to build
+        commit=$(env "${GIT_ENV_UNSET[@]}" git rev-parse --verify --quiet "$loid^{commit}") \
+            || die "line $line_no: '$lref' ($loid) does not peel to a commit (unsupported ref target)"
+        [[ $seen == *" $commit "* ]] && continue
+        seen+="$commit "
+        printf '%s\n' "$commit"
+    done
+}
+
+cmd=${1:-}
+case $cmd in
+    stages) run_stages ;;
+    fast-inner) run_fast ;;
+    fast)
+        need nix git
+        exec nix develop --no-update-lock-file --no-write-lock-file --builders "" --command bash "$0" fast-inner
+        ;;
+    full)
+        need git
+        rev=${2:-HEAD}
+        sha=$(git rev-parse --verify "$rev^{commit}") || die "unknown revision $rev"
+        qualify_many "$sha"
+        ;;
+    push-gate)
+        # stdin: Git's ref updates. Args: remote name and url (unused here; LFS gets them in the hook).
+        tips=$(parse_push_tips) || exit 1
+        if [[ -z $tips ]]; then log "no commits to validate (deletion-only or empty push)"; exit 0; fi
+        mapfile -t tip_array <<< "$tips"
+        qualify_many "${tip_array[@]}"
+        ;;
+    cache-report)
+        init_ci_paths
+        du -sh "$CI_ROOT"/target/* 2> /dev/null || echo "no CI targets under $CI_ROOT/target"
+        echo "ci root: $CI_ROOT"; du -sh "$CI_ROOT" 2> /dev/null
+        ;;
+    cache-prune)
+        init_ci_paths; acquire_lock
+        if [[ ${2:-} == --yes ]]; then
+            rm -rf -- "${CI_ROOT:?}/target"; echo "removed $CI_ROOT/target"
+        else
+            du -sh "$CI_ROOT"/target/* 2> /dev/null || true
+            echo "dry run; pass --yes to delete $CI_ROOT/target"
+        fi
+        ;;
+    *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+esac

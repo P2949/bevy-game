@@ -1,0 +1,47 @@
+[package]
+name = "bevy-game"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+description = "Bevy 3D starter game tracking Bevy main at a pinned revision"
+publish = false
+
+[lib]
+name = "bevy_game"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bevy-game"
+path = "src/main.rs"
+
+[features]
+# Features are additive; the separation below only holds if release and profiling
+# builds are invoked WITHOUT them (see .cargo/config.toml aliases). Never use --all-features.
+default = []
+# Bevy dev collection: inspector (F12), render dev tools, asset file watcher, debug names.
+dev = ["bevy/dev", "bevy/bevy_ui_debug"]
+# Fast incremental linking via libbevy_dylib. Development only; never release/profile/debug.
+fast-link = ["bevy/dynamic_linking"]
+
+[dependencies]
+# Exact upstream main revision (research snapshot, 20 Dec 2026). Updated deliberately on an
+# update branch, never via a path dependency on the separate upstream clone.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "addd6a4822e8ef2cb462c224a9007d3fd555cf95", features = [
+  # Both Linux windowing backends are explicit even though defaults include them:
+  # native Wayland for everyday use, X11 for XWayland-only tools (RenderDoc).
+  "wayland",
+  "x11",
+] }
+
+[profile.dev]
+opt-level = 1
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

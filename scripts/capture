@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# RenderDoc frame capture of the STATIC dev binary under XWayland. Deliberately separate from the
+# normal native-Wayland run (upstream Bevy #21292 / RenderDoc Wayland limits): the environment
+# below applies to this one process only; nothing global changes.
+#
+#   scripts/capture            build, then launch under renderdoccmd (press PrtScrn to capture;
+#                              F12 is the Bevy inspector). Captures go to ./captures (git-ignored).
+#   scripts/capture replay F   open a capture in qrenderdoc through X11.
+set -euo pipefail
+: "${BEVY_GAME_RENDERDOC_LAYER_PATH:?run inside the project shell (nix develop / direnv)}"
+captures=${BEVY_GAME_CAPTURE_DIR:-$PWD/captures}
+mkdir -p "$captures"
+
+if [[ ${1:-} == replay ]]; then
+    [[ -n ${2:-} ]] || { echo "usage: $0 replay CAPTURE.rdc" >&2; exit 2; }
+    test -n "${DISPLAY:-}" || { echo "no X11 DISPLAY (is XWayland running?)" >&2; exit 1; }
+    exec env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET QT_QPA_PLATFORM=xcb \
+        VK_ADD_IMPLICIT_LAYER_PATH="$BEVY_GAME_RENDERDOC_LAYER_PATH" qrenderdoc "$2"
+fi
+
+test -n "${DISPLAY:-}" || { echo "no X11 DISPLAY: XWayland is required for RenderDoc capture" >&2; exit 1; }
+exe=$(cargo build --locked --features dev --message-format=json \
+    | jq -r 'select(.executable != null and (.target.kind | index("bin"))) | .executable' | tail -n1)
+[[ -x $exe ]] || { echo "could not determine the built executable" >&2; exit 1; }
+echo "capturing $exe (static dev build, X11 via XWayland)" >&2
+# RenderDoc hooks dlopen, so libraries the game dlopens (libvulkan, libxkbcommon-x11, libX11)
+# are resolved from librenderdoc's context, not the executable's RUNPATH. Hand the shell's
+# runtime library directories to the GAME process only (via `env`, after renderdoccmd), never to
+# renderdoccmd itself and never globally.
+: "${BEVY_GAME_RUNTIME_LIBS:?run inside the project shell}"
+[[ -e ${BEVY_GAME_RUNTIME_LIBS%%:*} ]] || { echo "runtime library directories missing" >&2; exit 1; }
+# `--opt-hook-children` keeps RenderDoc injected across the `env` exec; wgpu's debug-build
+# validation request is switched off (no validation layer during the first capture).
+# Not `cargo run`: the capture executable must be the real binary. No MangoHud, gamescope or
+# validation layer for the first capture. The layer is made visible to this process only.
+exec env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$BEVY_GAME_RENDERDOC_LAYER_PATH" \
+    BEVY_ASSET_ROOT="$PWD" WGPU_VALIDATION=0 WGPU_DEBUG=0 \
+    renderdoccmd capture -d "$PWD" -c "$captures/bevy-game" --opt-disallow-vsync --opt-hook-children -w env "LD_LIBRARY_PATH=$BEVY_GAME_RUNTIME_LIBS" "$exe"

@@ -1,0 +1,14 @@
+/target/
+/.direnv/
+/result
+/result-*
+# RenderDoc captures, logs, scratch (never source control)
+*.rdc
+/captures/
+/logs/
+*.log
+*.tmp
+*~
+*.swp
+*.blend1
+*.blend@

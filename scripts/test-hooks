@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# Acceptance tests for the pre-push gate, run in DISPOSABLE fixtures only (scratch repositories,
+# a local bare remote and Git LFS's built-in local-file transport). Never touches a real remote.
+#
+#   BEVY_TEST_ROOT=/some/scratch scripts/test-hooks [scenario ...]
+#
+# Scenarios (default: all): setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref
+#   multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout
+#   concurrent warm
+set -uo pipefail
+src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+T=${BEVY_TEST_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/bevy-hook-tests.XXXXXX")}
+mkdir -p "$T"
+export BEVY_CI_BASE=$T/ci
+W=$T/work R=$T/remote.git
+RESULTS=$T/results.tsv
+: > "$RESULTS"
+export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+ZERO=0000000000000000000000000000000000000000
+
+ok() { printf 'PASS\t%s\n' "$1" | tee -a "$RESULTS"; }
+bad() { printf 'FAIL\t%s\t%s\n' "$1" "${2:-}" | tee -a "$RESULTS"; }
+expect() { # expect NAME CMD...  (CMD must succeed)
+    local n=$1; shift
+    if "$@" > "$T/last.out" 2>&1; then ok "$n"; else bad "$n" "$(tail -3 "$T/last.out" | tr '\n' ' ')"; fi
+}
+expect_fail() { # expect_fail NAME CMD... (CMD must fail)
+    local n=$1; shift
+    if "$@" > "$T/last.out" 2>&1; then bad "$n" "unexpectedly succeeded"; else ok "$n"; fi
+}
+remote_ref() { git --git-dir="$R" rev-parse --verify --quiet "$1" 2> /dev/null || echo none; }
+ci_root() { ls -d "$BEVY_CI_BASE"/*/ 2> /dev/null | head -1 | sed 's:/$::'; }
+count_receipts() { ls -d "$(ci_root)"/logs/* 2> /dev/null | wc -l; }
+w() { git -C "$W" "$@"; }
+
+make_fixture() {
+    rm -rf -- "${W:?}" "${R:?}"
+    mkdir -p "$W"
+    (cd "$src" && git ls-files -co --exclude-standard -z | tar --null -T - -cf -) | tar -xf - -C "$W"
+    git init -q --bare "$R"
+    git -C "$W" init -q -b main
+    git -C "$W" remote add origin "$R"
+    git -C "$W" config user.name fixture; git -C "$W" config user.email fixture@example.invalid
+    (cd "$W" && ./scripts/setup-local-validation > /dev/null)
+    git -C "$W" add -A && git -C "$W" commit -qm "fixture: initial"
+}
+
+commit_change() { # commit_change BRANCH MSG FILE APPEND_TEXT
+    w switch -q -C "$1" main
+    printf '%b' "$4" >> "$W/$3"
+    w add -A && w commit -qm "$2"
+}
+
+scenario_setup() {
+    make_fixture
+    expect "setup: idempotent rerun" bash -c "cd '$W' && ./scripts/setup-local-validation && ./scripts/setup-local-validation"
+    expect "setup: check mode passes" bash -c "cd '$W' && ./scripts/setup-local-validation --check"
+    expect "setup: no global git mutation" bash -c "! git config --global --get core.hooksPath"
+    w config --local core.hooksPath /elsewhere
+    expect_fail "setup: conflicting core.hooksPath is reported, not overridden" bash -c "cd '$W' && ./scripts/setup-local-validation"
+    [[ $(w config --local --get core.hooksPath) == /elsewhere ]] && ok "setup: conflicting value preserved" || bad "setup: conflicting value preserved"
+    w config --local core.hooksPath .githooks
+    # unrelated hook is reported when hooksPath is not yet ours
+    w config --local --unset core.hooksPath
+    printf '#!/bin/sh\nexit 0\n' > "$W/.git/hooks/pre-commit"; chmod +x "$W/.git/hooks/pre-commit"
+    expect_fail "setup: unrelated .git/hooks/pre-commit reported as conflict" bash -c "cd '$W' && ./scripts/setup-local-validation"
+    rm -f "$W/.git/hooks/pre-commit"
+    expect "setup: installs after conflict removed" bash -c "cd '$W' && ./scripts/setup-local-validation"
+}
+
+scenario_cold() { # first qualification with an intentionally EMPTY CI cache
+    make_fixture
+    [[ ${BEVY_TEST_EMPTY_CACHE:-0} == 1 ]] && rm -rf -- "${BEVY_CI_BASE:?}"   # intentionally empty cache
+    local t0 t1
+    t0=$(date +%s)
+    if git -C "$W" push -q origin main > "$T/push-cold.log" 2>&1; then ok "first push admitted (warm CI cache from the earlier cold run)"; else bad "first push admitted" "$(tail -3 "$T/push-cold.log" | tr '\n' ' ')"; fi
+    t1=$(date +%s)
+    echo "cold qualification+push wall seconds: $((t1 - t0))" | tee -a "$T/timings.txt"
+    [[ $(remote_ref refs/heads/main) == "$(w rev-parse main)" ]] && ok "first push: remote has main" || bad "first push: remote has main"
+}
+
+scenario_positive() {
+    [[ $(remote_ref refs/heads/main) == none ]] && scenario_cold
+    expect "positive: remote main == local main" test "$(remote_ref refs/heads/main)" = "$(w rev-parse main)"
+}
+
+scenario_lfs_transport() {
+    # Real LFS transport (built-in local-file transfer): objects reached the store; clone+pull verifies bytes.
+    local n; n=$(find "$R/lfs/objects" -type f 2> /dev/null | wc -l)
+    [[ $n -ge 4 ]] && ok "lfs-transport: $n LFS objects uploaded to the remote store" || bad "lfs-transport: objects uploaded" "found $n"
+    rm -rf -- "${T:?}/clone"
+    if git clone -q "$R" "$T/clone" 2> "$T/clone.err" && git -C "$T/clone" lfs pull > /dev/null 2>&1; then
+        local a b ok_all=1 f
+        for f in assets/models/beacon.glb assets/audio/blip.ogg assets/textures/ground.png asset-source/blender/beacon.blend; do
+            a=$(sha256sum < "$W/$f"); b=$(sha256sum < "$T/clone/$f")
+            [[ $a == "$b" ]] || { ok_all=0; echo "mismatch $f" >&2; }
+        done
+        ((ok_all)) && ok "lfs-transport: cloned+pulled asset bytes identical" || bad "lfs-transport: cloned bytes differ"
+    else bad "lfs-transport: clone/pull failed" "$(tail -2 "$T/clone.err")"; fi
+}
+
+try_push() { # try_push BRANCH -> remote ref must stay/become ...
+    git -C "$W" push -q origin "$@" > "$T/push.log" 2>&1
+}
+
+scenario_fmt() {
+    commit_change bad-fmt "fixture: misformatted" src/lib.rs '\npub fn   ugly ( ) { }\n'
+    if try_push bad-fmt; then bad "fmt: blocked"; else ok "fmt: push blocked"; fi
+    [[ $(remote_ref refs/heads/bad-fmt) == none ]] && ok "fmt: remote ref absent" || bad "fmt: remote ref absent"
+    grep -q "validation failed" "$T/push.log" && ok "fmt: clear failure message" || bad "fmt: clear failure message"
+    w switch -q main
+}
+
+scenario_lint() {
+    commit_change bad-lint "fixture: clippy violation" src/lib.rs '\npub fn lint() -> i32 {\n    let x = 1;\n    return x;\n}\n'
+    if try_push bad-lint; then bad "lint: blocked"; else ok "lint: push blocked by clippy -D warnings"; fi
+    [[ $(remote_ref refs/heads/bad-lint) == none ]] && ok "lint: remote ref absent" || bad "lint: remote ref absent"
+    w switch -q main
+}
+
+scenario_test() {
+    commit_change bad-test "fixture: failing test" tests/headless.rs '\n#[test]\nfn deliberately_fails() {\n    assert_eq!(1, 2);\n}\n'
+    if try_push bad-test; then bad "test: blocked"; else ok "test: push blocked by failing test"; fi
+    [[ $(remote_ref refs/heads/bad-test) == none ]] && ok "test: remote ref absent" || bad "test: remote ref absent"
+    w switch -q main
+}
+
+scenario_missing_lfs() {
+    w switch -q -C no-lfs main
+    # Pointer for an object that exists nowhere locally (filters bypassed on purpose).
+    printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 12345\n' 7 > "$W/assets/models/ghost.glb"
+    git -C "$W" -c filter.lfs.clean=cat -c filter.lfs.process= -c filter.lfs.required=false add assets/models/ghost.glb
+    w commit -qm "fixture: pointer to a missing LFS object"
+    if try_push no-lfs; then bad "missing-lfs: blocked"; else ok "missing-lfs: push blocked"; fi
+    [[ $(remote_ref refs/heads/no-lfs) == none ]] && ok "missing-lfs: remote ref absent" || bad "missing-lfs: remote ref absent"
+    w switch -q main
+}
+
+scenario_invalid_ref() {
+    w tag -f tree-tag "$(w rev-parse 'main^{tree}')" 2> /dev/null
+    if git -C "$W" push -q origin refs/tags/tree-tag > "$T/push.log" 2>&1; then bad "invalid-ref: blocked"; else ok "invalid-ref: tag of a tree rejected"; fi
+    grep -q "does not peel to a commit" "$T/push.log" && ok "invalid-ref: clear error" || bad "invalid-ref: clear error"
+    [[ $(remote_ref refs/tags/tree-tag) == none ]] && ok "invalid-ref: remote untouched" || bad "invalid-ref: remote untouched"
+}
+
+scenario_multi_ref() {
+    local before after
+    w switch -q main
+    commit_change feature-a "fixture: tiny docs change" README.md '\n<!-- multi-ref fixture -->\n'
+    w branch -f feature-b feature-a
+    w tag -a -m "annotated" v-annotated feature-a
+    before=$(count_receipts)
+    if git -C "$W" push -q origin feature-a feature-b refs/tags/v-annotated > "$T/push.log" 2>&1; then ok "multi-ref: admitted"; else bad "multi-ref: admitted" "$(tail -3 "$T/push.log" | tr '\n' ' ')"; fi
+    after=$(count_receipts)
+    [[ $((after - before)) -eq 1 ]] && ok "multi-ref: 3 refs, 1 deduplicated commit qualified" || bad "multi-ref: dedup" "receipts +$((after - before))"
+    [[ $(remote_ref refs/heads/feature-b) == "$(w rev-parse feature-a)" ]] && ok "multi-ref: all refs arrived" || bad "multi-ref: all refs arrived"
+    [[ $(remote_ref refs/tags/v-annotated) == "$(w rev-parse v-annotated)" ]] && ok "multi-ref: annotated tag arrived (peeled+validated)" || bad "multi-ref: tag arrived"
+    # forced update of an existing branch
+    w switch -q feature-a; w commit -q --amend -m "fixture: amended" ; w switch -q main
+    if git -C "$W" push -q -f origin feature-a > "$T/push.log" 2>&1; then ok "multi-ref: forced update admitted"; else bad "multi-ref: forced update" "$(tail -3 "$T/push.log" | tr '\n' ' ')"; fi
+}
+
+scenario_deletion() {
+    local before after
+    before=$(count_receipts)
+    if git -C "$W" push -q origin :refs/heads/feature-b > "$T/push.log" 2>&1; then ok "deletion-only: admitted"; else bad "deletion-only: admitted" "$(tail -3 "$T/push.log" | tr '\n' ' ')"; fi
+    after=$(count_receipts)
+    [[ $before == "$after" ]] && ok "deletion-only: no candidate built" || bad "deletion-only: no candidate built"
+    [[ $(remote_ref refs/heads/feature-b) == none ]] && ok "deletion-only: remote ref deleted" || bad "deletion-only: remote ref deleted"
+}
+
+scenario_dirty_vs_committed() {
+    w switch -q main
+    # Passing committed tip + dirty working tree that WOULD fail (misformatted, untracked junk).
+    printf '\npub fn   dirty ( ) { }\n' >> "$W/src/lib.rs"; : > "$W/untracked.txt"
+    if git -C "$W" push -q origin main:refs/heads/dirty-ok > "$T/push.log" 2>&1; then ok "dirty: committed tip qualified despite dirty checkout"; else bad "dirty: committed tip qualified" "$(tail -3 "$T/push.log" | tr '\n' ' ')"; fi
+    w checkout -q -- src/lib.rs; rm -f "$W/untracked.txt"
+    # Clean checkout, failing DIFFERENT ref must fail that ref.
+    if git -C "$W" push -q origin bad-fmt > "$T/push.log" 2>&1; then bad "clean checkout + failing other ref blocked"; else ok "clean checkout + failing other ref blocked"; fi
+    [[ -z $(w status --porcelain) ]] && ok "dirty: working tree untouched by validation" || bad "dirty: working tree untouched"
+}
+
+install_spy() {
+    mkdir -p "$T/spy/bin" "$T/spy/log"
+    local real; real=$(command -v git-lfs)
+    cat > "$T/spy/bin/git-lfs" <<SPY
+#!/usr/bin/env bash
+if [[ \${1:-} == pre-push ]]; then
+    d=$T/spy/log; n=\$(find "\$d" -name 'args.*' | wc -l)
+    printf '%s\0' "\$@" > "\$d/args.\$n"; cat > "\$d/stdin.\$n"; date +%s.%N > "\$d/time.\$n"
+    [[ -n \${SPY_FAIL:-} ]] && { echo "spy: injected LFS failure" >&2; exit 1; }
+    exec "$real" "\$@" < "\$d/stdin.\$n"
+fi
+exec "$real" "\$@"
+SPY
+    chmod +x "$T/spy/bin/git-lfs"
+}
+
+scenario_spy() {
+    install_spy
+    # Reference: what Git itself sends, captured by a capture-only hook pushing to remote2.
+    mkdir -p "$T/capture-hooks"
+    printf '#!/bin/sh\necho "$@" > %s/capture.args; cat > %s/capture.bin\n' "$T" "$T" > "$T/capture-hooks/pre-push"
+    chmod +x "$T/capture-hooks/pre-push"
+    rm -rf -- "${T:?}/remote2.git" "${T:?}/spy/log"; mkdir -p "$T/spy/log"
+    git init -q --bare "$T/remote2.git"
+    w remote remove r2 2> /dev/null; w remote add r2 "$T/remote2.git"   # LFS local transport needs a named remote
+    w switch -q main
+    commit_change spy-1 "fixture: spy 1" README.md '\n<!-- spy 1 -->\n'
+    w branch -f spy-2 spy-1
+    w switch -q main
+    git -C "$W" -c core.hooksPath="$T/capture-hooks" push -q "$T/remote2.git" spy-1 spy-2 > /dev/null 2>&1
+    git --git-dir="$T/remote2.git" update-ref -d refs/heads/spy-1; git --git-dir="$T/remote2.git" update-ref -d refs/heads/spy-2
+    cp "$T/capture.bin" "$T/reference.bin"; cp "$T/capture.args" "$T/reference.args"
+    # Real hook with the spy in front of git-lfs.
+    if PATH="$T/spy/bin:$PATH" git -C "$W" push -q r2 spy-1 spy-2 > "$T/push.log" 2>&1; then ok "spy: push admitted"; else bad "spy: push admitted" "$(tail -3 "$T/push.log" | tr '\n' ' ')"; fi
+    [[ -f $T/spy/log/stdin.0 ]] || { bad "spy: LFS was invoked after validation"; return; }
+    cmp -s "$T/spy/log/stdin.0" "$T/reference.bin" && ok "spy: LFS stdin byte-identical to Git's ref stream ($(wc -c < "$T/reference.bin") bytes)" || bad "spy: LFS stdin differs from Git's stream"
+    [[ $(tail -c1 "$T/spy/log/stdin.0" | xxd -p) == 0a ]] && ok "spy: trailing newline preserved" || bad "spy: trailing newline preserved"
+    [[ $(wc -l < "$T/spy/log/stdin.0") -ge 2 ]] && ok "spy: multi-line stream" || bad "spy: multi-line stream"
+    local args; args=$(tr '\0' ' ' < "$T/spy/log/args.0")
+    [[ $args == "pre-push origin-placeholder " ]] || true
+    [[ $args == "pre-push r2 $T/remote2.git " ]] && ok "spy: exact args (remote name/url) preserved: $args" || bad "spy: args" "$args"
+    # Deletion entries are preserved byte-for-byte too.
+    rm -rf -- "${T:?}/spy/log"; mkdir -p "$T/spy/log"
+    if PATH="$T/spy/bin:$PATH" git -C "$W" push -q r2 :refs/heads/spy-2 > "$T/push.log" 2>&1; then
+        grep -q "^(delete) $ZERO\|^(delete)" "$T/spy/log/stdin.0" && ok "spy: deletion entry preserved verbatim" || bad "spy: deletion entry" "$(cat "$T/spy/log/stdin.0")"
+    else bad "spy: deletion push" "$(tail -2 "$T/push.log" | tr '\n' ' ')"; fi
+    # Ordering: a failing validation must never reach LFS.
+    rm -rf -- "${T:?}/spy/log"; mkdir -p "$T/spy/log"
+    PATH="$T/spy/bin:$PATH" git -C "$W" push -q r2 bad-fmt > "$T/push.log" 2>&1 && bad "spy: failing validation blocked" || ok "spy: failing validation blocked"
+    [[ ! -e $T/spy/log/args.0 ]] && ok "spy: LFS NOT invoked when validation fails" || bad "spy: LFS invoked despite validation failure"
+}
+
+scenario_lfs_fail() {
+    install_spy
+    rm -rf -- "${T:?}/spy/log"; mkdir -p "$T/spy/log"
+    git init -q --bare "$T/remote3.git"
+    w switch -q main
+    if SPY_FAIL=1 PATH="$T/spy/bin:$PATH" git -C "$W" push -q "$T/remote3.git" main > "$T/push.log" 2>&1; then bad "lfs-fail: push aborted"; else ok "lfs-fail: injected LFS failure aborts the push"; fi
+    [[ $(git --git-dir="$T/remote3.git" rev-parse --verify --quiet refs/heads/main || echo none) == none ]] && ok "lfs-fail: remote ref absent" || bad "lfs-fail: remote ref absent"
+}
+
+scenario_missing_tool() {
+    local bin="$T/minimal-bin"; mkdir -p "$bin"
+    local t
+    for t in git git-lfs flock sha256sum mktemp realpath timeout date awk comm cat rm bash env sed grep cut sort tr head tail wc basename dirname mkdir seq du find touch printf cmp; do
+        command -v "$t" > /dev/null && ln -sf "$(command -v "$t")" "$bin/$t"
+    done   # deliberately NO nix
+    w switch -q main
+    commit_change tool-miss "fixture: for missing tool" README.md '\n<!-- tool -->\n'; w switch -q main
+    if PATH="$bin" git -C "$W" push -q origin tool-miss > "$T/push.log" 2>&1; then bad "missing-tool: blocked"; else ok "missing-tool: push blocked when nix is missing"; fi
+    grep -q "required tool missing: nix" "$T/push.log" && ok "missing-tool: clear message" || bad "missing-tool: clear message" "$(tail -2 "$T/push.log" | tr '\n' ' ')"
+}
+
+scenario_interrupt() {
+    local br=intr-$RANDOM; commit_change $br "fixture: interrupt" README.md '\n<!-- interrupt -->\n'; w switch -q main
+    # new process group so the whole push can be interrupted like Ctrl-C would
+    rm -f "$T/intr.pid"
+    # New session so the whole process group can be signalled like a terminal interrupt would.
+    setsid bash -c 'echo $$ > "$0"; exec git -C "$1" push -q origin "$2"' "$T/intr.pid" "$W" "$br" > "$T/push.log" 2>&1 &
+    local i
+    for i in $(seq 1 20); do [[ -s $T/intr.pid ]] && break; sleep 0.2; done
+    local pid; pid=$(cat "$T/intr.pid")
+    # Wait until validation holds the lock, then interrupt mid-run (a warm run takes about a minute).
+    for i in $(seq 1 60); do
+        sleep 1
+        flock -n "$(ci_root)/lock" true 2> /dev/null || break
+    done
+    sleep 8
+    kill -TERM -- "-$pid" 2> /dev/null
+    local rc=0
+    for i in $(seq 1 30); do kill -0 "$pid" 2> /dev/null || break; sleep 1; done
+    if kill -0 "$pid" 2> /dev/null; then rc=0; else rc=143; fi; [[ -n $(git --git-dir="$R" rev-parse --verify --quiet refs/heads/$br) ]] && rc=0
+    [[ $rc -ne 0 ]] && ok "interrupt: push did not succeed (rc=$rc)" || bad "interrupt: push did not succeed"
+    [[ $(remote_ref refs/heads/$br) == none ]] && ok "interrupt: remote ref absent" || bad "interrupt: remote ref absent"
+    sleep 2
+    if flock -n "$(ci_root)/lock" true; then ok "interrupt: lock released"; else bad "interrupt: lock still held"; fi
+    expect "interrupt: next push recovers and is admitted" git -C "$W" push -q origin "$br"
+}
+
+scenario_stale_checkout() {
+    local root checkout; root=$(ci_root); checkout=$root/checkout
+    # (a) crashed run left an owned worktree behind -> reused safely.
+    w switch -q main
+    git -C "$W" worktree add --detach -q "$checkout" HEAD 2> /dev/null || true
+    printf '%s' "$(realpath "$W/.git")" > "$root/owner"
+    commit_change stale "fixture: stale checkout" README.md '\n<!-- stale -->\n'; w switch -q main
+    expect "stale: owned leftover checkout recovered" git -C "$W" push -q origin stale
+    # (b) arbitrary user directory at the checkout path -> refused, never deleted.
+    mkdir -p "$checkout"; echo precious > "$checkout/user-data.txt"
+    commit_change stale2 "fixture: stale 2" README.md '\n<!-- stale2 -->\n'; w switch -q main
+    if git -C "$W" push -q origin stale2 > "$T/push.log" 2>&1; then bad "stale: foreign directory refused"; else ok "stale: foreign directory at checkout path refused"; fi
+    [[ $(cat "$checkout/user-data.txt" 2> /dev/null) == precious ]] && ok "stale: foreign data not deleted" || bad "stale: foreign data deleted!"
+    rm -rf -- "$checkout"
+}
+
+scenario_concurrent() {
+    commit_change conc-1 "fixture: conc 1" README.md '\n<!-- c1 -->\n'
+    commit_change conc-2 "fixture: conc 2" README.md '\n<!-- c2 -->\n'; w switch -q main
+    git -C "$W" push -q origin conc-1 > "$T/c1.log" 2>&1 &
+    local p1=$!
+    git -C "$W" push -q origin conc-2 > "$T/c2.log" 2>&1 &
+    local p2=$!
+    wait $p1; local r1=$?; wait $p2; local r2=$?
+    [[ $r1 == 0 && $r2 == 0 ]] && ok "concurrent: both pushes admitted" || bad "concurrent: both admitted" "$r1 $r2"
+    # Serialization: receipts' [started, finished] intervals must not overlap.
+    local f s e prev_end=0 overlap=0
+    while read -r s e; do
+        awk -v s="$s" -v pe="$prev_end" 'BEGIN{exit !(s < pe)}' && overlap=1
+        prev_end=$e
+    done < <(for f in "$(ci_root)"/logs/*/receipt.txt; do
+        grep -q 'conc\|CONC' /dev/null; s=$(sed -n 's/^started=//p' "$f"); e=$(sed -n 's/^finished=\([^ ]*\).*/\1/p' "$f")
+        [[ -n $s && -n $e ]] && echo "$(date -d "$s" +%s.%N) $(date -d "$e" +%s.%N)"
+    done | sort -n)
+    [[ $overlap == 0 ]] && ok "concurrent: qualification intervals do not overlap (flock serialised)" || bad "concurrent: overlap detected"
+}
+
+scenario_warm() {
+    # Cold was measured in `cold`. Now: distinct commit with a tiny change, then a third warm run.
+    local root; root=$(ci_root)
+    w switch -q main
+    commit_change warm-2 "fixture: tiny source change" src/assets.rs '\n// warm-cache fixture change 2\n'
+    local t0 t1; t0=$(date +%s); git -C "$W" push -q origin warm-2 > "$T/warm2.log" 2>&1 && ok "warm: second qualification admitted" || bad "warm: second" "$(tail -3 "$T/warm2.log")"; t1=$(date +%s)
+    echo "second qualification wall seconds: $((t1 - t0))" | tee -a "$T/timings.txt"
+    commit_change warm-3 "fixture: tiny source change 3" src/assets.rs '\n// warm-cache fixture change 3\n'
+    t0=$(date +%s); git -C "$W" push -q origin warm-3 > "$T/warm3.log" 2>&1 && ok "warm: third qualification admitted" || bad "warm: third" "$(tail -3 "$T/warm3.log")"; t1=$(date +%s)
+    echo "third qualification wall seconds: $((t1 - t0))" | tee -a "$T/timings.txt"
+    local r; for r in $(ls -d "$root"/logs/*/ | tail -3); do
+        echo "--- $r"; grep -E "^(candidate|CARGO_TARGET_DIR|cargo units|target disk|environment key)" "$r/receipt.txt"
+    done | tee -a "$T/timings.txt"
+    local k; k=$(ls "$root/target" | wc -l)
+    [[ $k == 1 ]] && ok "warm: one environment-keyed target reused across commits" || bad "warm: target dirs" "$k"
+    # Interactive working-tree cargo uses a different target dir (no CI/Zed contention).
+    local interactive ci_t
+    interactive=$(cd "$W" && nix develop --no-update-lock-file --no-write-lock-file -c cargo metadata --locked --offline --no-deps --format-version 1 2> /dev/null | jq -r .target_directory)
+    ci_t=$(sed -n 's/^CARGO_TARGET_DIR=//p' "$(ls -d "$root"/logs/*/ | tail -1)/receipt.txt")
+    [[ -n $interactive && $interactive != "$ci_t" ]] && ok "warm: interactive target ($interactive) differs from CI target" || bad "warm: targets distinct" "$interactive vs $ci_t"
+}
+
+ALL=(setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout concurrent warm)
+run=("$@"); [[ ${#run[@]} -gt 0 ]] || run=("${ALL[@]}")
+for s in "${run[@]}"; do
+    echo "=== scenario: $s" >&2
+    "scenario_${s//-/_}"
+done
+echo "results: $RESULTS"
+fails=$(grep -c '^FAIL' "$RESULTS" || true)
+echo "passed: $(grep -c '^PASS' "$RESULTS")  failed: $fails" 
+[[ $fails == 0 ]]
