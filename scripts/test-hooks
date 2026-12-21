@@ -320,6 +320,13 @@ scenario_stale_checkout() {
     if git -C "$W" push -q origin stale2 > "$T/push.log" 2>&1; then bad "stale: foreign directory refused"; else ok "stale: foreign directory at checkout path refused"; fi
     [[ $(cat "$checkout/user-data.txt" 2> /dev/null) == precious ]] && ok "stale: foreign data not deleted" || bad "stale: foreign data deleted!"
     rm -rf -- "$checkout"
+    # (c) owned checkout whose worktree metadata was destroyed (crash/kill -9) -> recreated, not fatal.
+    git -C "$W" worktree prune
+    git -C "$W" worktree add --detach -q "$checkout" main
+    printf '%s' "$(realpath "$W/.git")" > "$root/owner"
+    rm -rf -- "$W/.git/worktrees/checkout"
+    commit_change stale3 "fixture: stale 3" README.md '\n<!-- stale3 -->\n'; w switch -q main
+    expect "stale: damaged owned checkout is recreated" git -C "$W" push -q origin stale3
 }
 
 scenario_concurrent() {

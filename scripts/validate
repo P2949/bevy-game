@@ -179,17 +179,28 @@ checkout_is_ours() {
     [[ $gd == "$COMMON"/worktrees/* ]]
 }
 
+add_checkout() { # add_checkout SHA  (fresh detached worktree at $CHECKOUT, owned by this repository)
+    printf '%s' "$COMMON" > "$(owner_file)"
+    gitm worktree prune
+    GIT_LFS_SKIP_SMUDGE=1 gitm worktree add --detach -q "$CHECKOUT" "$1"
+}
+
 prepare_checkout() { # prepare_checkout SHA
     local sha=$1
     if [[ -e $CHECKOUT || -L $CHECKOUT ]]; then
         checkout_is_ours || die "refusing to reuse $CHECKOUT: it is not a CI-owned worktree of this repository (nothing deleted)"
-        gitc reset --hard -q
-        gitc clean -ffdxq
-        GIT_LFS_SKIP_SMUDGE=1 gitc checkout --detach -q "$sha"
+        if gitc rev-parse --git-dir > /dev/null 2>&1; then
+            gitc reset --hard -q
+            gitc clean -ffdxq
+            GIT_LFS_SKIP_SMUDGE=1 gitc checkout --detach -q "$sha"
+        else
+            # Owned, but its worktree metadata is damaged (e.g. a crash or kill -9 mid-cleanup).
+            log "CI-owned checkout is damaged; recreating it"
+            rm -rf -- "${CHECKOUT:?}"
+            add_checkout "$sha"
+        fi
     else
-        printf '%s' "$COMMON" > "$(owner_file)"
-        gitm worktree prune
-        GIT_LFS_SKIP_SMUDGE=1 gitm worktree add --detach -q "$CHECKOUT" "$sha"
+        add_checkout "$sha"
     fi
     # Hydrate LFS content explicitly from the shared LOCAL object store (no network fetch).
     gitc lfs checkout > /dev/null
