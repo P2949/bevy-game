@@ -6,7 +6,7 @@
 #
 # Scenarios (default: all): setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref
 #   multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout
-#   concurrent warm feature-graph timeout cache-prune lfs-asset-change
+#   concurrent warm feature-graph timeout cache-prune lfs-asset-change harness
 set -uo pipefail
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 T=${BEVY_TEST_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/bevy-hook-tests.XXXXXX")}
@@ -468,7 +468,16 @@ scenario_lfs_asset_change() {
     ! grep -q "^${after%% *}  $f$" "$receipt" && ok "lfs-asset-change: checked-out commit's asset hash does not appear" || bad "lfs-asset-change: hydrated from the wrong commit"
 }
 
-ALL=(setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout concurrent warm feature-graph timeout cache-prune lfs-asset-change)
+scenario_harness() {
+    # The harness itself: unknown scenario names are rejected up front (exit 2, nothing built).
+    local out rc=0
+    out=$(BEVY_TEST_ROOT="$T/harness-probe" "$src/scripts/test-hooks" no-such-scenario 2>&1) || rc=$?
+    [[ $rc -eq 2 ]] && ok "harness: unknown scenario exits 2" || bad "harness: unknown scenario exit status" "$rc"
+    [[ $out == *"unknown scenario: no-such-scenario"* ]] && ok "harness: unknown scenario is named in the message" || bad "harness: message" "$out"
+    [[ ! -e $T/harness-probe/work ]] && ok "harness: no fixture was built for an unknown scenario" || bad "harness: fixture built despite unknown scenario"
+}
+
+ALL=(setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout concurrent warm feature-graph timeout cache-prune lfs-asset-change harness)
 run=("$@"); [[ ${#run[@]} -gt 0 ]] || run=("${ALL[@]}")
 # Reject unknown scenario names before running (or building) anything.
 for s in "${run[@]}"; do

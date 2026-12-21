@@ -25,9 +25,7 @@
           "extraArgs": ["--locked"]
         },
         "check": {
-          "command": "check",
-          "features": ["dev", "fast-link"],
-          "extraArgs": ["--locked"]
+          "command": "check"
         },
         "checkOnSave": true
       }

@@ -60,3 +60,21 @@ as a coordinate mismatch first.
 - Automated RenderDoc replay assertions.
 
 There is deliberately no `just`/`make` layer; the entry points are `cargo` aliases and `scripts/*`.
+
+## Zed, direnv and debugging notes (from post-activation checks)
+
+- **Allow the `.envrc` before opening the project in Zed.** If direnv has not allowed it, Zed's
+  shell-hook environment lacks the dev shell, `ignore_system_version = false` then silently falls back
+  to a downloaded rust-analyzer, and the toolchain, RUSTFLAGS and linker are not inherited. Verify with
+  `readlink /proc/$(pgrep -f 'rust-analyzer$')/exe`: it must be a `/nix/store/...rust-analyzer-preview-...` path.
+- `.zed/settings.json` passes `--locked` through `cargo.extraArgs` only. rust-analyzer's check command
+  inherits it, and repeating it in `check.extraArgs` makes `cargo check` fail to start.
+- rust-analyzer and CI use separate target directories (`<checkout>/target` vs
+  `.local-ci/.../target/<env-key>`), so they do not contend for the same lock.
+- `gdb` prints an "auto-load safe path" notice for `libstdc++` pretty printers; it is harmless. Do not
+  add `set auto-load safe-path /`.
+- CodeLLDB: the Nix adapter is on the shell PATH as `codelldb` and answers DAP `initialize`. Zed's
+  integration is unverified; a candidate is `"dap": {"CodeLLDB": {"binary": "codelldb"}}`.
+- `perf stat` works for user-space counters only (`perf_event_paranoid=2`); system-wide and kernel
+  counters need a deliberate sysctl change, which this setup does not make.
+- MangoHud 0.8.3's `mangohud` wrapper crashes the game on this setup (see `docs/validation-evidence.md`).
