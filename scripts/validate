@@ -263,7 +263,7 @@ qualify_one() { # qualify_one SHA
             --command env "CARGO_TARGET_DIR=$target" "BEVY_CI_LOG_DIR=$logdir" "BEVY_CI_ROOT_DIR=$CI_ROOT" \
                 "CARGO_TERM_VERBOSE=true" \
                 "BEVY_CI_DYNAMIC_BUILD=${BEVY_CI_DYNAMIC_BUILD:-0}" \
-                $1 ) || rc=$?
+                bash "$CHECKOUT/scripts/validate" stages > "$logdir/run.log" 2>&1 ) || rc=$?
     local fresh compiled
     fresh=$(grep -c '^ *Fresh ' "$logdir/run.log" || true)
     compiled=$(grep -c '^ *Compiling ' "$logdir/run.log" || true)
