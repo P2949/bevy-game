@@ -87,7 +87,7 @@ switch; this work did not touch it, and `origin/main` now needs that branch merg
 | b2e8761 | `MANGOHUD=1 MANGOHUD_CONFIG=fps,frametime,cpu_stats` game with `BEVY_GAME_SMOKE=toggles BEVY_GAME_SMOKE_KEEP=1`, grim screenshot mid-run | headless sway, X11 (not the live seat) | PASS (layer route): overlay renders (GPU/CPU/VULKAN, 62 FPS, frametime graph). The `mangohud` wrapper command itself stays FAIL above | `E/logs/mh-overlay.png`, `E/logs/mh-layer2.log` |
 | b2e8761 | `BEVY_CI_DYNAMIC_BUILD=1 ./scripts/validate full b2e8761` | terminal | PASS (build-dynamic 3.7 s, cached) | `E/receipts/game-dynamic-full-b2e8761/` |
 | b2e8761 | `git push` pre-push gate (`validate push-gate`) | terminal | PASS (`faacf56..b2e8761`) | `E/receipts/game-push-gate-b2e8761/` |
-| NixosConf 81aecdf (deploy branch) | `./scripts/validate affected` | terminal | NOT COMPLETED when written (still in fast stage); `fast` + desktop-evaluation passed earlier. Not claimed as PASS | `/etc/nixos/.git/worktrees/nixosconf-bevy-deploy/local-validation/` |
+| NixosConf 81aecdf (deploy branch) | `./scripts/validate affected` | terminal | PASS (exit 0); the deployed generation 169 is this commit, not merge 8e43fa1 (documented deviation) | `E/receipts/nixosconf/81aecdf/affected.json` |
 | n/a | Zed 1.22.0 (unstable) rather than 1.25.3 (stable) | n/a | OWNER-ACCEPTED EXCEPTION (the plan states it) | PLAN.md section 1 |
 
 ## Manual-only (not performed by the agent)
