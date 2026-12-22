@@ -101,7 +101,7 @@ has not been booted yet. "headless" means an isolated headless sway, never the l
 | NixosConf 1722f5c | n/a | terminal | Vulkan loader/ICD/layer provenance, 26.11 vs 26.05 vs devShell | RECORDED | `E/vulkan-provenance-2026-12-22.md` |
 | NixosConf 1722f5c | n/a | terminal | game devShell `vulkaninfo` against the 26.11 RADV ICD | FAIL: needs `GLIBC_2.44`, devShell has 2.42; no drivers found. Resolve before activating 26.11 | same |
 | NixosConf 81aecdf | 169 | terminal | backup ref `refs/backup/deploy-bevy-on-research-81aecdf` and git bundle | DONE (local only) | `E/deploy-bevy-on-research-81aecdf.bundle` |
-| NixosConf 66bc71d | n/a | terminal | zed.nix rust-analyzer comment (branch `fix/zed-rust-analyzer-comment`) | committed locally, comment only, not qualified or merged | git |
+| NixosConf 66bc71d | n/a | terminal | zed.nix rust-analyzer comment (branch `fix/zed-rust-analyzer-comment`) | `./scripts/validate affected --base 1722f5c` PASS; committed locally, not merged | `E/receipts/nixosconf/66bc71d/affected.json` |
 | 91e1a7a | 167 booted | terminal | `./scripts/test-hooks` | PASS: 28 scenarios, 146 checks, 0 failures | `E/logs/test-hooks-91e1a7a.log` |
 | 91e1a7a | 167 booted | terminal | `BEVY_CI_DYNAMIC_BUILD=1 ./scripts/validate full 91e1a7a` | PASS, `build-dynamic PASS`, `verdict=PASS` | `E/receipts/game-dynamic-full-91e1a7a/` |
 | 91e1a7a | 167 booted | headless, X11 | `BEVY_GAME_SMOKE=move` (travel vs simulation time, tagged Space cue) | PASS (audibility not verified) | `E/logs/smoke-91e1a7a-move.log` |
