@@ -101,4 +101,6 @@ There is deliberately no `just`/`make` layer; the entry points are `cargo` alias
   integration is unverified; a candidate is `"dap": {"CodeLLDB": {"binary": "codelldb"}}`.
 - `perf stat` works for user-space counters only (`perf_event_paranoid=2`); system-wide and kernel
   counters need a deliberate sysctl change, which this setup does not make.
-- MangoHud 0.8.3's `mangohud` wrapper crashes the game on this setup (see `docs/validation-evidence.md`).
+- MangoHud (0.8.3 and 0.8.4) crashes the game at exit on Wayland, both through the `mangohud` wrapper and
+  through `MANGOHUD=1` (the layer alone); X11 passes. It is a MangoHud teardown bug that `vkcube` also hits
+  (see `docs/validation-evidence.md`). Leave MangoHud off for Wayland runs.

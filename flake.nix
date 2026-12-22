@@ -4,12 +4,13 @@
   inputs = {
     # General development packages (independent of the workstation's lock).
     nixpkgs.url = "github:NixOS/nixpkgs/c59305bab2065cfecc4944690d9eedbb56f3a9fa";
-    # Graphics tooling set: deliberately a separate, older input. It matches the stable
-    # package set that supplies the *host* Vulkan loader/tools (1.4.341.0) on the workstation,
+    # Graphics tooling set: deliberately a separate input. It matches the stable package set
+    # that supplies the *host* Vulkan loader/tools (1.4.363 on the workstation's 26.11 line),
     # so the shell's loader, validation layers and RenderDoc do not skew from the host.
     # This is a loader/tooling compatibility boundary, NOT a driver pin: the host's RADV ICD
-    # is always used.
-    nixpkgs-graphics.url = "github:NixOS/nixpkgs/1f607aa79b6356ed45d3cd3c8079c196e79efa2c";
+    # is always used. The set's glibc must be at least as new as the host driver's, or the
+    # tools cannot load it; a 26.05 (glibc 2.42) set cannot load the 26.11 driver.
+    nixpkgs-graphics.url = "github:NixOS/nixpkgs/278fc0985ac9e8660f513971a9192699f0b63dd1";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
