@@ -100,6 +100,7 @@ has not been booted yet. "headless" means an isolated headless sway, never the l
 | NixosConf 1722f5c | 167 booted | terminal, build-only | `./scripts/validate full` (no switch) | PASS | `E/receipts/nixosconf/1722f5c/full.json` |
 | NixosConf 1722f5c | n/a | terminal | Vulkan loader/ICD/layer provenance, 26.11 vs 26.05 vs devShell | RECORDED | `E/vulkan-provenance-2026-12-22.md` |
 | NixosConf 1722f5c | n/a | terminal | game devShell `vulkaninfo` against the 26.11 RADV ICD | FAIL: needs `GLIBC_2.44`, devShell has 2.42; no drivers found. Resolve before activating 26.11 | same |
+| NixosConf 81aecdf | 167 booted (169 is the boot default) | terminal, build-only | `./scripts/validate full` (run after activation, not before) | PASS | `E/receipts/nixosconf/81aecdf/full.json` |
 | NixosConf 81aecdf | 169 | terminal | backup ref `refs/backup/deploy-bevy-on-research-81aecdf` and git bundle | DONE (local only) | `E/deploy-bevy-on-research-81aecdf.bundle` |
 | NixosConf 66bc71d | n/a | terminal | zed.nix rust-analyzer comment (branch `fix/zed-rust-analyzer-comment`) | `./scripts/validate affected --base 1722f5c` PASS; committed locally, not merged | `E/receipts/nixosconf/66bc71d/affected.json` |
 | 91e1a7a | 167 booted | terminal | `./scripts/test-hooks` | PASS: 28 scenarios, 146 checks, 0 failures | `E/logs/test-hooks-91e1a7a.log` |
