@@ -5,6 +5,10 @@ use bevy::prelude::*;
 
 pub struct FeedbackPlugin;
 
+/// Marks the audio entity spawned by pressing Space.
+#[derive(Component)]
+pub struct BlipCue;
+
 impl Plugin for FeedbackPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, spawn_hud)
@@ -51,6 +55,7 @@ fn play_blip(
 ) {
     if keys.just_pressed(KeyCode::Space) {
         commands.spawn((
+            BlipCue,
             AudioPlayer::new(asset_server.load(assets::BLIP_SOUND)),
             PlaybackSettings::DESPAWN,
         ));

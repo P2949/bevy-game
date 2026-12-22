@@ -5,8 +5,10 @@
 #   scripts/validate full [REV]           qualify the exact commit REV (default HEAD) as a push would
 #   scripts/validate push-gate REMOTE URL < updates   pre-push entry point (reads Git's ref lines)
 #   scripts/validate cache-report         CI cache disk usage
+#   scripts/validate cache-protect REV    owner-selected baseline: protect the cache key that passed REV
 #   scripts/validate cache-prune [--yes] [--all]  delete OBSOLETE environment-key targets (dry run
-#                                         without --yes); --all also purges the current warm key
+#                                         without --yes); keeps the protected and last-pass keys
+#                                         and refuses without a protected key; --all purges all
 #   scripts/validate stages               INTERNAL: run candidate stages inside the nix shell
 #   scripts/validate qualify-one SHA      INTERNAL: one qualification, run in its own process group
 #
@@ -45,20 +47,34 @@ stage() { # stage NAME CMD...
     return $rc
 }
 
+# Exit 0: FILE is an LFS pointer. 1: hydrated content. 2: missing or unreadable.
+lfs_pointer_state() {
+    local prefix
+    [[ -f $1 && -r $1 ]] || return 2
+    prefix=$(head -c 64 -- "$1" | tr -d '\0') || return 2
+    [[ $prefix == "$LFS_POINTER_MAGIC"* ]]
+}
+
 lfs_policy() {
     # Every tracked file matching an LFS pattern must be stored as an LFS pointer in the commit,
     # and no tracked asset may be an unhydrated pointer in the working tree.
+    # errexit is off inside a stage, so every command that can fail is checked explicitly.
     local want have missing
-    want=$(git ls-files -z -- '*.blend' '*.glb' '*.ogg' '*.wav' '*.flac' '*.png' '*.ktx2' | tr '\0' '\n' | sort)
-    have=$(git lfs ls-files --name-only | sort)
-    missing=$(comm -23 <(printf '%s\n' "$want") <(printf '%s\n' "$have"))
+    want=$(git ls-files -- '*.blend' '*.glb' '*.ogg' '*.wav' '*.flac' '*.png' '*.ktx2') \
+        || { echo "git ls-files failed"; return 1; }
+    have=$(git lfs ls-files --name-only) \
+        || { echo "git lfs ls-files failed; refusing to treat that as 'no LFS files'"; return 1; }
+    missing=$(comm -23 <(sort <<< "$want") <(sort <<< "$have")) || { echo "comparing asset lists failed"; return 1; }
     [[ -z $missing ]] || { echo "binary assets not stored via LFS:"; echo "$missing"; return 1; }
-    local f bad=0
+    local f bad=0 state
     while IFS= read -r f; do
         [[ -n $f ]] || continue
-        if [[ ! -e $f ]] || head -c 64 -- "$f" | grep -q "^version https://git-lfs"; then
-            echo "unhydrated or missing LFS object: $f"; bad=1
-        fi
+        state=0; lfs_pointer_state "$f" || state=$?
+        case $state in
+            0) echo "unhydrated LFS object (still a pointer): $f"; bad=1 ;;
+            1) ;;
+            *) echo "missing or unreadable LFS file: $f"; bad=1 ;;
+        esac
     done <<< "$have"
     ((bad == 0)) || return 1
     git lfs fsck --objects
@@ -158,11 +174,32 @@ init_ci_paths() {
     mkdir -p -m 700 "$CI_ROOT"
 }
 
+describe_lock_holder() {
+    local info pid
+    info=$(cat "$CI_ROOT/lock.info" 2> /dev/null) || { echo 'holder unknown'; return 0; }
+    pid=$(sed -n 's/^pid \([0-9]*\) .*/\1/p' <<< "$info")
+    if [[ -n $pid && -d /proc/$pid ]]; then
+        echo "$info"
+    else
+        echo "stale metadata '$info': that process is gone, a surviving child may still hold the lock"
+    fi
+}
+
+# Only call while holding the lock, so another holder's metadata is never removed.
+release_lock_info() { rm -f -- "$CI_ROOT/lock.info"; }
+
+publish() { # publish FILE CONTENT  (atomic replace; callers hold the lock)
+    local tmp
+    tmp=$(mktemp "$1.XXXXXX") || return 1
+    printf '%s\n' "$2" > "$tmp" && mv -f -- "$tmp" "$1"
+}
+
 acquire_lock() {
     local wait=${BEVY_CI_LOCK_TIMEOUT:-1800}
+    [[ $wait =~ ^[0-9]{1,7}$ ]] || die "BEVY_CI_LOCK_TIMEOUT must be a whole number of seconds, got '$wait'"
     exec 9> "$CI_ROOT/lock"
     if ! flock -n 9; then
-        log "waiting up to ${wait}s for another validation ($(cat "$CI_ROOT/lock.info" 2> /dev/null || echo 'holder unknown')) to release $CI_ROOT/lock"
+        log "waiting up to ${wait}s for another validation ($(describe_lock_holder)) to release $CI_ROOT/lock"
         flock -w "$wait" 9 || die "another validation still holds $CI_ROOT/lock after ${wait}s (BEVY_CI_LOCK_TIMEOUT)"
     fi
     printf 'pid %s since %s\n' "$$" "$(date -Is)" > "$CI_ROOT/lock.info"
@@ -183,6 +220,12 @@ add_checkout() { # add_checkout SHA  (fresh detached worktree at $CHECKOUT, owne
     printf '%s' "$COMMON" > "$(owner_file)"
     gitm worktree prune
     GIT_LFS_SKIP_SMUDGE=1 gitm worktree add --detach -q "$CHECKOUT" "$1"
+}
+
+list_lfs_files() { # list_lfs_files VAR  (candidate checkout; a git-lfs failure is fatal)
+    local __out
+    __out=$(gitc lfs ls-files --name-only) || die "git lfs ls-files failed in the candidate checkout"
+    printf -v "$1" '%s' "$__out"
 }
 
 prepare_checkout() { # prepare_checkout SHA
@@ -206,13 +249,17 @@ prepare_checkout() { # prepare_checkout SHA
     gitc lfs checkout > /dev/null
     [[ $(gitc rev-parse HEAD) == "$sha" ]] || die "candidate HEAD mismatch"
     [[ -z $(gitc status --porcelain --untracked-files=all) ]] || die "candidate checkout is dirty after LFS hydration (missing LFS objects?)"
-    local f
+    local f files state
+    list_lfs_files files
     while IFS= read -r f; do
         [[ -n $f ]] || continue
-        if head -c 64 -- "$CHECKOUT/$f" | grep -q "^$LFS_POINTER_MAGIC"; then
-            die "LFS object for '$f' is missing locally (still a pointer); cannot qualify $sha"
-        fi
-    done < <(gitc lfs ls-files --name-only)
+        state=0; lfs_pointer_state "$CHECKOUT/$f" || state=$?
+        case $state in
+            0) die "LFS object for '$f' is missing locally (still a pointer); cannot qualify $sha" ;;
+            1) ;;
+            *) die "LFS file '$f' is missing or unreadable in the candidate checkout; cannot qualify $sha" ;;
+        esac
+    done <<< "$files"
 }
 
 cleanup_checkout() {
@@ -245,11 +292,19 @@ qualify_one() { # qualify_one SHA
     local flock_hash; flock_hash=$(sha256sum "$CHECKOUT/flake.lock" | cut -d' ' -f1)
     local key; key=$(printf '%s\n%s\n' "$ident" "$flock_hash" | sha256sum | cut -c1-16)
     local target="$CI_ROOT/target/$key"
-    printf '%s\n' "$key" > "$CI_ROOT/current-key"
 
     local stamp; stamp=$(date +%Y%m%dT%H%M%S)
-    local logdir="$CI_ROOT/logs/$stamp-$short"
-    mkdir -p -m 700 "$logdir"
+    mkdir -p -m 700 "$CI_ROOT/logs"
+    local logdir; logdir=$(mktemp -d "$CI_ROOT/logs/$stamp-$short.XXXXXX") || die "cannot create a receipt directory"
+    # Written to receipt.partial.txt; renamed to receipt.txt only once it carries a verdict.
+    local partial="$logdir/receipt.partial.txt"
+    local files lfs_hashes='' lf line
+    list_lfs_files files
+    while IFS= read -r lf; do
+        [[ -n $lf ]] || continue
+        line=$(cd "$CHECKOUT" && sha256sum -- "$lf") || die "cannot hash LFS file '$lf'"
+        lfs_hashes+="$line"$'\n'
+    done <<< "$files"
     {
         echo "candidate=$sha"
         echo "flake.lock sha256=$flock_hash"
@@ -259,10 +314,9 @@ qualify_one() { # qualify_one SHA
         echo "$ident"
         # Proof that LFS content was hydrated from THIS commit, not from whatever is checked out.
         echo "lfs content (sha256  path):"
-        local lf
-        while IFS= read -r lf; do [[ -n $lf ]] && (cd "$CHECKOUT" && sha256sum -- "$lf"); done < <(gitc lfs ls-files --name-only)
+        printf '%s' "$lfs_hashes"
         echo "started=$(date -Is)"
-    } > "$logdir/receipt.txt"
+    } > "$partial"
     log "qualifying $sha (env key $key, target $target, logs $logdir)"
 
     local rc=0
@@ -279,55 +333,103 @@ qualify_one() { # qualify_one SHA
     fresh=$(grep -c '^ *Fresh ' "$logdir/run.log" || true)
     compiled=$(grep -c '^ *Compiling ' "$logdir/run.log" || true)
     {
-        echo "finished=$(date -Is) exit=$rc"
+        echo "finished=$(date -Is) stages_exit=$rc"
         echo "cargo units Fresh=$fresh Compiling=$compiled"
-        echo "target disk usage: $(du -sh "$target" | cut -f1)"
-        [[ -f $logdir/stages.tsv ]] && { echo "stages (name status seconds):"; cat "$logdir/stages.tsv"; }
-    } >> "$logdir/receipt.txt"
+        echo "target disk usage: $(du -sh "$target" 2> /dev/null | cut -f1)"
+        if [[ -f $logdir/stages.tsv ]]; then echo "stages (name status seconds):"; cat "$logdir/stages.tsv"; fi
+    } >> "$partial"
+    # Postconditions come before the verdict; PASS is written only if every one held.
+    local head status why=''
     if [[ $rc != 0 ]]; then
-        tail -n 40 "$logdir/run.log" >&2 || true
-        die "candidate $sha FAILED validation (exit $rc); evidence: $logdir"
+        why="stages failed (exit $rc)"
+    elif ! head=$(gitc rev-parse HEAD) || [[ $head != "$sha" ]]; then
+        why="candidate changed during validation (HEAD is ${head:-unreadable})"
+    elif ! status=$(gitc status --porcelain --untracked-files=all) || [[ -n $status ]]; then
+        why="candidate changed during validation (checkout not clean)"
     fi
-    [[ $(gitc rev-parse HEAD) == "$sha" && -z $(gitc status --porcelain --untracked-files=all) ]] \
-        || die "candidate changed during validation"
+    echo "verdict=$([[ -z $why ]] && echo PASS || echo "FAIL: $why")" >> "$partial"
+    mv -- "$partial" "$logdir/receipt.txt"
+    if [[ -n $why ]]; then
+        tail -n 40 "$logdir/run.log" >&2 || true
+        die "candidate $sha FAILED validation: $why; evidence: $logdir"
+    fi
+    publish "$CI_ROOT/last-pass-key" "$key $sha" || die "could not record the last successful key"
     log "candidate $sha PASSED; receipt $logdir/receipt.txt (evidence only; the next push is validated again)"
 }
 
 # Process-group supervision state is global: the EXIT trap runs after qualify_many has returned.
 QM_PID=0
+QM_REAPED=0
 QM_WD=0
 qm_kill_group() {
     ((QM_PID > 0)) || return 0
-    kill -TERM -- "-$QM_PID" 2> /dev/null || true
+    # Signal the group and, in case the worker has not reached setsid yet, the process itself.
+    # The bare-PID fallback is only safe while the worker is unreaped (no PID reuse).
+    kill -TERM -- "-$QM_PID" 2> /dev/null || { ((QM_REAPED == 0)) && kill -TERM "$QM_PID" 2> /dev/null; } || true
     local i
     for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$QM_PID" 2> /dev/null || break; sleep 1; done
     kill -KILL -- "-$QM_PID" 2> /dev/null || true
 }
+qm_stop_watchdog() {
+    ((QM_WD > 0)) || return 0
+    kill -TERM "$QM_WD" 2> /dev/null || true
+    wait "$QM_WD" 2> /dev/null || true
+    QM_WD=0
+}
 qm_on_exit() {
-    if ((QM_WD > 0)); then kill -TERM -- "-$QM_WD" 2> /dev/null || true; fi
+    qm_stop_watchdog
     qm_kill_group
     cleanup_checkout
+    rm -f -- "$CI_ROOT/ready"
+    release_lock_info
+}
+
+# The worker leads its own process group only after setsid has run. Wait for it to say so before
+# arming the timer or relying on group signals. 1 = it exited (or never reported) first.
+qm_await_worker() { # qm_await_worker READY_FILE
+    local i
+    for ((i = 0; i < 600; i++)); do
+        [[ -f $1 && $(cat -- "$1" 2> /dev/null) == "$QM_PID" ]] && return 0
+        kill -0 "$QM_PID" 2> /dev/null || return 1
+        sleep 0.1
+    done
+    return 1
 }
 
 qualify_many() { # qualify_many SHA...
+    local sha limit=${BEVY_CI_TIMEOUT-14400} rc ready flag
+    # Validated before the lock, the worker or the timer exist.
+    [[ $limit =~ ^[1-9][0-9]{0,6}$ ]] || die "BEVY_CI_TIMEOUT must be a positive whole number of seconds, got '$limit'"
     init_ci_paths
-    need git nix flock sha256sum realpath timeout date awk comm setsid
+    need git nix flock sha256sum realpath timeout date awk comm setsid mktemp
     acquire_lock
     trap qm_on_exit EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    local sha limit=${BEVY_CI_TIMEOUT:-14400} flag="$CI_ROOT/timed-out" rc
+    flag="$CI_ROOT/timed-out" ready="$CI_ROOT/ready"
     for sha in "$@"; do
-        rm -f -- "$flag"
+        rm -f -- "$flag" "$ready"
         # New session = own process group: env-key shell, checkout hydration and every stage
         # (nix, cargo, rustc, ...) are bounded and killable together.
-        setsid bash "$0" qualify-one "$sha" &
-        QM_PID=$!
-        # The watchdog is its own group too, so cancelling it never leaves a stray sleep behind.
-        setsid bash -c 'sleep "$1"; : > "$2"; kill -TERM -- "-$3" 2> /dev/null; sleep 15; kill -KILL -- "-$3" 2> /dev/null' _ "$limit" "$flag" "$QM_PID" &
-        QM_WD=$!
+        BEVY_CI_READY_FILE=$ready setsid bash "$0" qualify-one "$sha" &
+        QM_PID=$! QM_REAPED=0
+        if qm_await_worker "$ready"; then
+            # The watchdog must not inherit the lock (fd 9), and takes its sleep down with it.
+            (
+                trap 'kill $(jobs -p) 2> /dev/null; exit 0' TERM
+                sleep "$limit" & wait $!
+                : > "$flag"
+                kill -TERM -- "-$QM_PID" 2> /dev/null
+                sleep 15 & wait $!
+                kill -KILL -- "-$QM_PID" 2> /dev/null
+            ) 9>&- > /dev/null 2>&1 &
+            QM_WD=$!
+        elif kill -0 "$QM_PID" 2> /dev/null; then
+            die "qualification worker for $sha never reported ready; killing it"
+        fi
         rc=0; wait "$QM_PID" || rc=$?
-        kill -TERM -- "-$QM_WD" 2> /dev/null || true; wait "$QM_WD" 2> /dev/null || true; QM_WD=0
+        QM_REAPED=1
+        qm_stop_watchdog
         qm_kill_group; QM_PID=0
         if [[ -e $flag ]]; then die "qualification of $sha exceeded BEVY_CI_TIMEOUT=${limit}s; its process group was killed"; fi
         ((rc == 0)) || exit "$rc"
@@ -354,6 +456,69 @@ parse_push_tips() {
     done
 }
 
+# Retention metadata: "<16 hex key> <commit>", written atomically under the lock.
+read_retention() { # read_retention FILE -> prints the key; 1 if missing, 2 if malformed
+    local line
+    [[ -e $1 ]] || return 1
+    line=$(cat -- "$1") || return 2
+    [[ $line =~ ^([0-9a-f]{16})\ ([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 2
+    echo "${BASH_REMATCH[1]}"
+}
+
+cache_protect() { # cache_protect REV
+    [[ -n $1 ]] || die "usage: cache-protect REV (a commit with a PASS receipt)"
+    local sha receipt found='' key
+    sha=$(env "${GIT_ENV_UNSET[@]}" git rev-parse --verify --quiet "$1^{commit}") || die "unknown revision $1"
+    for receipt in "$CI_ROOT"/logs/*/receipt.txt; do   # sorted by timestamp: the last match is newest
+        [[ -f $receipt ]] || continue
+        grep -x "candidate=$sha" "$receipt" > /dev/null || continue
+        grep -x 'verdict=PASS' "$receipt" > /dev/null || continue
+        found=$receipt
+    done
+    [[ -n $found ]] || die "no PASS receipt for $sha; qualify it first (scripts/validate full $sha)"
+    key=$(sed -n 's/^environment key=//p' "$found")
+    [[ $key =~ ^[0-9a-f]{16}$ ]] || die "receipt $found has a malformed environment key"
+    [[ -d $CI_ROOT/target/$key ]] || die "no cache for key $key (already pruned?); requalify $sha first"
+    publish "$CI_ROOT/protected-key" "$key $sha" || die "could not publish the protected key"
+    echo "protected cache key $key (baseline $sha)"
+}
+
+# Default: delete only OBSOLETE environment keys, keeping the owner-protected baseline key AND the
+# key of the last successful qualification. --all is an explicit full purge.
+cache_prune() {
+    local mode=obsolete apply=0 a d name protected='' last='' rc why=''
+    for a in "$@"; do
+        case $a in --yes) apply=1 ;; --all) mode=all ;; *) die "cache-prune: unknown argument '$a'" ;; esac
+    done
+    if [[ $mode == obsolete ]]; then
+        rc=0; protected=$(read_retention "$CI_ROOT/protected-key") || rc=$?
+        if ((rc == 1)); then why="no protected baseline key recorded (run cache-protect REV)"
+        elif ((rc != 0)); then why="protected-key metadata is malformed (run cache-protect REV)"
+        elif [[ ! -d $CI_ROOT/target/$protected ]]; then why="protected key $protected has no cache directory"; fi
+        rc=0; last=$(read_retention "$CI_ROOT/last-pass-key") || rc=$?
+        ((rc != 2)) || why="last-pass-key metadata is malformed"
+        if [[ -n $why ]]; then
+            ((apply == 0)) || die "refusing to delete anything: $why; use --all to purge everything"
+            log "warning: --yes would refuse: $why"
+        fi
+    fi
+    local victims=()
+    for d in "$CI_ROOT"/target/*; do
+        [[ -d $d ]] || continue
+        name=$(basename -- "$d")
+        [[ $mode == all || ($name != "$protected" && $name != "$last") ]] && victims+=("$d")
+    done
+    local kept="protected: ${protected:-none}, last pass: ${last:-none}"
+    [[ $mode == all ]] && kept="nothing"
+    if ((${#victims[@]} == 0)); then echo "nothing to prune (kept $kept)"; return 0; fi
+    du -sh "${victims[@]}"
+    if ((apply)); then
+        rm -rf -- "${victims[@]}"; echo "removed ${#victims[@]} target dir(s); kept $kept"
+    else
+        echo "dry run; pass --yes to delete the above (kept $kept; --all purges everything)"
+    fi
+}
+
 [[ ${BEVY_VALIDATE_LIB:-0} == 1 ]] && return 0   # sourced by scripts/test-hooks for unit-level tests
 
 cmd=${1:-}
@@ -361,7 +526,10 @@ case $cmd in
     qualify-one)
         # INTERNAL: runs as the leader of its own process group, started by qualify_many.
         init_ci_paths
-        need git nix sha256sum realpath date awk comm
+        need git nix sha256sum realpath date awk comm mktemp
+        # Readiness handshake: setsid has run, so group signals now reach this worker.
+        [[ -z ${BEVY_CI_TEST_READY_DELAY:-} ]] || sleep "$BEVY_CI_TEST_READY_DELAY"   # test seam
+        [[ -z ${BEVY_CI_READY_FILE:-} ]] || publish "$BEVY_CI_READY_FILE" "$$"
         qualify_one "$2"
         ;;
     stages) run_stages ;;
@@ -388,30 +556,14 @@ case $cmd in
         du -sh "$CI_ROOT"/target/* 2> /dev/null || echo "no CI targets under $CI_ROOT/target"
         echo "ci root: $CI_ROOT"; du -sh "$CI_ROOT" 2> /dev/null
         ;;
-    cache-prune)
-        # Default: delete only OBSOLETE environment keys (everything but the key of the most recent
-        # qualification). --all is an explicit full purge, including the warm cache.
-        init_ci_paths; acquire_lock
-        mode=obsolete; apply=0
-        for a in "${@:2}"; do
-            case $a in --yes) apply=1 ;; --all) mode=all ;; *) die "cache-prune: unknown argument '$a'" ;; esac
-        done
-        current=$(cat "$CI_ROOT/current-key" 2> /dev/null || true)
-        if [[ $mode == obsolete && -z $current ]]; then
-            die "no current environment key recorded yet (run a qualification first); use --all to purge everything"
-        fi
-        shopt -s nullglob
-        victims=()
-        for d in "$CI_ROOT"/target/*; do
-            [[ $mode == all || $(basename -- "$d") != "$current" ]] && victims+=("$d")
-        done
-        if ((${#victims[@]} == 0)); then echo "nothing to prune (current key: ${current:-none})"; exit 0; fi
-        du -sh "${victims[@]}"
-        if ((apply)); then
-            rm -rf -- "${victims[@]}"; echo "removed ${#victims[@]} target dir(s); kept current key ${current:-none}"
-        else
-            echo "dry run; pass --yes to delete the above (current key kept: ${current:-none}; --all purges it too)"
-        fi
+    cache-protect)
+        # Owner-selected baseline: record the environment key that qualified REV as protected.
+        init_ci_paths; acquire_lock; trap release_lock_info EXIT
+        cache_protect "${2:-}"
         ;;
-    *) sed -n '2,14p' "$0" >&2; exit 2 ;;
+    cache-prune)
+        init_ci_paths; acquire_lock; trap release_lock_info EXIT
+        cache_prune "${@:2}"
+        ;;
+    *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac

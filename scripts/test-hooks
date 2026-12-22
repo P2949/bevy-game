@@ -6,7 +6,8 @@
 #
 # Scenarios (default: all): setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref
 #   multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout
-#   concurrent warm feature-graph timeout cache-prune lfs-asset-change harness
+#   concurrent warm feature-graph timeout cache-prune retention receipts lfs-errors diagnostics
+#   lfs-asset-change harness
 set -uo pipefail
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 T=${BEVY_TEST_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/bevy-hook-tests.XXXXXX")}
@@ -76,6 +77,7 @@ scenario_setup() {
     printf '#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || exit 2\ngit lfs pre-push "$@"\necho extra-logic >> /tmp/never\n' > "$W/.git/hooks/pre-push"
     chmod +x "$W/.git/hooks/pre-push"
     expect_fail "setup: custom hook that chains to LFS plus extra logic is refused" bash -c "cd '$W' && ./scripts/setup-local-validation"
+    grep "after a git-lfs upgrade" "$T/last.out" > /dev/null && ok "setup: refusal explains the git-lfs upgrade case" || bad "setup: upgrade note missing"
     printf '#!/bin/sh\n# mentions git lfs only in a comment\nexit 0\n' > "$W/.git/hooks/pre-push"
     expect_fail "setup: hook that merely mentions git lfs is refused" bash -c "cd '$W' && ./scripts/setup-local-validation"
     [[ -f $W/.git/hooks/pre-push ]] && ok "setup: refused hook left in place, not deleted" || bad "setup: refused hook deleted"
@@ -350,7 +352,7 @@ scenario_concurrent() {
     local s1 e1 s2 e2
     s1=$(date -d "$(sed -n 's/^started=//p' "$f1")" +%s.%N); e1=$(date -d "$(sed -n 's/^finished=\([^ ]*\).*/\1/p' "$f1")" +%s.%N)
     s2=$(date -d "$(sed -n 's/^started=//p' "$f2")" +%s.%N); e2=$(date -d "$(sed -n 's/^finished=\([^ ]*\).*/\1/p' "$f2")" +%s.%N)
-    grep -q 'exit=0' "$f1" && grep -q 'exit=0' "$f2" && ok "concurrent: both receipts record exit=0" || bad "concurrent: receipt exit codes"
+    grep -qx 'verdict=PASS' "$f1" && grep -qx 'verdict=PASS' "$f2" && ok "concurrent: both receipts record verdict=PASS" || bad "concurrent: receipt verdicts"
     if awk -v s1="$s1" -v e1="$e1" -v s2="$s2" -v e2="$e2" 'BEGIN{exit !(e1 <= s2 || e2 <= s1)}'; then
         ok "concurrent: the two qualification intervals do not overlap (flock serialised)"
     else bad "concurrent: overlap detected" "[$s1,$e1] vs [$s2,$e2]"; fi
@@ -429,25 +431,166 @@ scenario_timeout() {
     [[ ! -e $(ci_root)/checkout ]] && ok "timeout: CI checkout removed" || bad "timeout: checkout left behind"
     [[ $(remote_ref refs/heads/$br) == none ]] && ok "timeout: remote ref absent" || bad "timeout: remote ref absent"
     expect "timeout: next run (default limit) succeeds" git -C "$W" push -q origin "$br"
+    # Invalid configuration is rejected before a lock, worker or timer exists.
+    local v out rc n=0
+    for v in abc 0 -5 1.5 '' ' 10' 99999999; do
+        rc=0; out=$(cd "$W" && BEVY_CI_BASE="$T/ci-badcfg" BEVY_CI_TIMEOUT="$v" ./scripts/validate full HEAD 2>&1) || rc=$?
+        [[ $rc -ne 0 && $out == *"BEVY_CI_TIMEOUT must be"* ]] || n=$((n + 1))
+    done
+    [[ $n == 0 ]] && ok "timeout: invalid BEVY_CI_TIMEOUT values rejected" || bad "timeout: invalid values accepted" "$n"
+    [[ ! -e $T/ci-badcfg ]] && ok "timeout: rejection happens before any CI state is created" || bad "timeout: CI state created for invalid config"
+    # Timer expiry right after a slow worker start: the handshake means the group is signalled.
+    br=tmo-early-$RANDOM; commit_change "$br" "fixture: early timeout" README.md '\n<!-- early -->\n'; w switch -q main
+    BEVY_CI_TEST_READY_DELAY=4 BEVY_CI_TIMEOUT=1 git -C "$W" push -q origin "$br" > "$T/push.log" 2>&1 && bad "timeout: startup timeout blocks" || ok "timeout: startup timeout blocks the push"
+    grep "exceeded BEVY_CI_TIMEOUT=1s" "$T/push.log" > /dev/null && ok "timeout: startup timeout message" || bad "timeout: startup message" "$(tail -3 "$T/push.log" | tr '\n' ' ')"
+    sleep 2
+    [[ -z $(survivors) ]] && flock -n "$(ci_root)/lock" true && ok "timeout: nothing survives a startup timeout" || bad "timeout: startup survivors" "$(survivors | tr '\n' ';')"
+    # A signal before the worker has reported ready.
+    (cd "$W" && exec env BEVY_CI_TEST_READY_DELAY=30 ./scripts/validate full "$br") > "$T/sig.log" 2>&1 &
+    local job=$!
+    sleep 4
+    kill -TERM "$job"; rc=0; wait "$job" || rc=$?
+    [[ $rc -eq 143 ]] && ok "timeout: signal during startup exits 143" || bad "timeout: startup signal status" "$rc"
+    sleep 2
+    [[ -z $(survivors) ]] && flock -n "$(ci_root)/lock" true && ok "timeout: nothing survives a startup signal" || bad "timeout: signal survivors" "$(survivors | tr '\n' ';')"
+    [[ ! -e $(ci_root)/lock.info ]] && ok "timeout: lock.info cleared" || bad "timeout: lock.info left behind"
+    expect "timeout: immediate retry after startup failures succeeds" git -C "$W" push -q origin "$br"
 }
+
+need_fixture() { [[ $(remote_ref refs/heads/main) != none ]] || scenario_cold; }
 
 scenario_cache_prune() {
     # Uses a SEPARATE cache base with fake keys so the warm fixture cache is never at risk.
-    local base="$T/ci-prune" root
-    rm -rf -- "$base"; mkdir -p "$base"
+    local base="$T/ci-prune" root sha=1111111111111111111111111111111111111111
+    local base_key=aaaaaaaaaaaaaaaa last_key=bbbbbbbbbbbbbbbb old1=cccccccccccccccc old2=dddddddddddddddd
+    rm -rf -- "${base:?}"; mkdir -p "$base"
+    [[ -d $W/.git ]] || make_fixture
     root=$(cd "$W" && BEVY_VALIDATE_LIB=1 BEVY_CI_BASE=$base bash -c '. scripts/validate; init_ci_paths; echo "$CI_ROOT"')
-    mkdir -p "$root/target/currentkey" "$root/target/oldkey1" "$root/target/oldkey2"
-    echo keep > "$root/target/currentkey/artifact"; echo old > "$root/target/oldkey1/artifact"
-    expect_fail "cache-prune: refuses obsolete-only mode with no recorded current key" bash -c "cd '$W' && BEVY_CI_BASE=$base ./scripts/validate cache-prune --yes"
-    printf 'currentkey\n' > "$root/current-key"
-    expect "cache-prune: dry run succeeds" bash -c "cd '$W' && BEVY_CI_BASE=$base ./scripts/validate cache-prune"
-    [[ -d $root/target/oldkey1 && -d $root/target/oldkey2 && -d $root/target/currentkey ]] && ok "cache-prune: dry run deletes nothing" || bad "cache-prune: dry run deleted something"
-    expect "cache-prune: --yes succeeds" bash -c "cd '$W' && BEVY_CI_BASE=$base ./scripts/validate cache-prune --yes"
-    [[ ! -e $root/target/oldkey1 && ! -e $root/target/oldkey2 ]] && ok "cache-prune: obsolete keys removed" || bad "cache-prune: obsolete keys remain"
-    [[ $(cat "$root/target/currentkey/artifact" 2> /dev/null) == keep ]] && ok "cache-prune: current (warm) key and its contents preserved" || bad "cache-prune: current key damaged"
-    expect_fail "cache-prune: unknown argument rejected" bash -c "cd '$W' && BEVY_CI_BASE=$base ./scripts/validate cache-prune --bogus"
-    expect "cache-prune: --all --yes full purge" bash -c "cd '$W' && BEVY_CI_BASE=$base ./scripts/validate cache-prune --all --yes"
-    [[ ! -e $root/target/currentkey ]] && ok "cache-prune: --all also purges the current key (documented)" || bad "cache-prune: --all left the current key"
+    local k
+    for k in $base_key $last_key $old1 $old2; do mkdir -p "$root/target/$k"; echo "$k" > "$root/target/$k/artifact"; done
+    prune() { (cd "$W" && BEVY_CI_BASE=$base ./scripts/validate cache-prune "$@"); }
+    all_present() { [[ -d $root/target/$base_key && -d $root/target/$last_key && -d $root/target/$old1 && -d $root/target/$old2 ]]; }
+    expect_fail "cache-prune: refuses with no protected key" prune --yes
+    printf '%s %s\n' "$last_key" "$sha" > "$root/last-pass-key"
+    expect_fail "cache-prune: last-pass alone is not a protected baseline" prune --yes
+    expect "cache-prune: dry run without a protected key only warns" prune
+    printf 'garbage\n' > "$root/protected-key"
+    expect_fail "cache-prune: refuses malformed protected metadata" prune --yes
+    printf '%s %s\n' eeeeeeeeeeeeeeee "$sha" > "$root/protected-key"
+    expect_fail "cache-prune: refuses a protected key with no cache directory" prune --yes
+    printf '%s %s\n' "$base_key" "$sha" > "$root/protected-key"; printf 'junk' > "$root/last-pass-key"
+    expect_fail "cache-prune: refuses malformed last-pass metadata" prune --yes
+    all_present && ok "cache-prune: every refusal deleted nothing" || bad "cache-prune: a refusal deleted something"
+    printf '%s %s\n' "$last_key" "$sha" > "$root/last-pass-key"
+    expect "cache-prune: dry run succeeds" prune
+    all_present && ok "cache-prune: dry run deletes nothing" || bad "cache-prune: dry run deleted something"
+    expect "cache-prune: --yes succeeds" prune --yes
+    [[ ! -e $root/target/$old1 && ! -e $root/target/$old2 ]] && ok "cache-prune: obsolete keys removed" || bad "cache-prune: obsolete keys remain"
+    [[ -f $root/target/$base_key/artifact && -f $root/target/$last_key/artifact ]] \
+        && ok "cache-prune: protected baseline AND last-pass keys preserved" || bad "cache-prune: a retained key was damaged"
+    [[ ! -e $root/lock.info ]] && ok "cache-prune: lock.info cleared on exit" || bad "cache-prune: lock.info left behind"
+    expect_fail "cache-prune: unknown argument rejected" prune --bogus
+    expect_fail "cache-prune: cache-protect needs a PASS receipt" bash -c "cd '$W' && BEVY_CI_BASE=$base ./scripts/validate cache-protect HEAD"
+    expect "cache-prune: --all --yes full purge" prune --all --yes
+    [[ ! -e $root/target/$base_key ]] && ok "cache-prune: --all also purges the protected key (documented)" || bad "cache-prune: --all left the protected key"
+}
+
+scenario_retention() {
+    # Real qualifications: owner-selected baseline versus the moving last-pass key.
+    need_fixture
+    local root; root=$(ci_root); w switch -q main
+    expect "retention: cache-protect records a passed commit" bash -c "cd '$W' && ./scripts/validate cache-protect origin/main"
+    local protected; protected=$(cat "$root/protected-key" 2> /dev/null)
+    [[ $protected =~ ^[0-9a-f]{16}\ $(remote_ref refs/heads/main)$ ]] && ok "retention: protected metadata is '<key> <commit>'" || bad "retention: protected metadata" "$protected"
+    printf '0000000000000000 %040d\n' 0 > "$root/last-pass-key"
+    local br=ret-bad-$RANDOM; commit_change "$br" "fixture: failing" src/lib.rs '\npub fn   ugly ( ) { }\n'; w switch -q main
+    if try_push "$br"; then bad "retention: failing push blocked"; else ok "retention: failing push blocked"; fi
+    [[ $(cat "$root/last-pass-key") == "0000000000000000 $(printf '%040d' 0)" ]] && ok "retention: a failed qualification does not move last-pass" || bad "retention: last-pass moved on failure"
+    local a=ret-a-$RANDOM b=ret-b-$RANDOM
+    commit_change "$a" "fixture: tip a" README.md '\n<!-- ret a -->\n'; commit_change "$b" "fixture: tip b" README.md '\n<!-- ret b -->\n'; w switch -q main
+    expect "retention: multi-tip push admitted" git -C "$W" push -q origin "$a" "$b"
+    [[ $(cat "$root/last-pass-key") != 0000000000000000* ]] && ok "retention: a successful qualification records last-pass" || bad "retention: last-pass not recorded"
+    [[ $(cat "$root/protected-key") == "$protected" ]] && ok "retention: multi-tip qualification leaves the protected key alone" || bad "retention: protected key moved"
+}
+
+scenario_receipts() {
+    need_fixture
+    local root; root=$(ci_root); w switch -q main
+    local n; n=$(ls -d "$root"/logs/*/ | wc -l)
+    expect "receipts: full qualification of the same commit, run 1" bash -c "cd '$W' && ./scripts/validate full main"
+    expect "receipts: full qualification of the same commit, run 2" bash -c "cd '$W' && ./scripts/validate full main"
+    [[ $(ls -d "$root"/logs/*/ | wc -l) -eq $((n + 2)) ]] && ok "receipts: each run has its own directory" || bad "receipts: directories collided"
+    local newest; newest=$(ls -td "$root"/logs/*/ | head -1)
+    grep -x 'verdict=PASS' "${newest}receipt.txt" > /dev/null && [[ ! -e ${newest}receipt.partial.txt ]] \
+        && ok "receipts: PASS verdict published atomically, no partial left" || bad "receipts: verdict" "$(ls "$newest")"
+    [[ ! -e $root/lock.info ]] && ok "receipts: lock.info cleared on normal exit" || bad "receipts: lock.info left behind"
+    # Postcondition failure after green stages: the candidate moves its own HEAD.
+    local br=post-$RANDOM before; before=$(cat "$root/last-pass-key")
+    w switch -q -C "$br" main
+    sed -i 's/^    echo "ALL STAGES PASSED"$/    git checkout -q HEAD^\n    echo "ALL STAGES PASSED"/' "$W/scripts/validate"
+    w commit -qam "fixture: candidate moves HEAD"; w switch -q main
+    if try_push "$br"; then bad "receipts: postcondition failure blocks"; else ok "receipts: postcondition failure blocks the push"; fi
+    newest=$(ls -td "$root"/logs/*/ | head -1)
+    grep '^verdict=FAIL: candidate changed' "${newest}receipt.txt" > /dev/null && ! grep -x 'verdict=PASS' "${newest}receipt.txt" > /dev/null \
+        && ok "receipts: stages passed but verdict is FAIL" || bad "receipts: postcondition verdict" "$(grep -a verdict "${newest}receipt.txt")"
+    grep 'stages_exit=0' "${newest}receipt.txt" > /dev/null && ok "receipts: stage exit recorded separately" || bad "receipts: stage exit"
+    [[ $(cat "$root/last-pass-key") == "$before" ]] && ok "receipts: last-pass unchanged after FAIL verdict" || bad "receipts: last-pass moved"
+}
+
+scenario_lfs_errors() {
+    # Unit-level: lfs_policy and list_lfs_files with a stub git; no nix, no network.
+    local d="$T/lfs-unit"; rm -rf -- "${d:?}"; mkdir -p "$d"
+    cat > "$T/lfs.sh" <<'LFS'
+set -uo pipefail
+export BEVY_VALIDATE_LIB=1
+. "$1"
+set +e
+MODE=$2
+cd "$3" || exit 99
+git() {
+    case "$1 ${2:-}" in
+        "ls-files --") echo asset.png ;;
+        "lfs ls-files") [[ $MODE == ls-fail ]] && return 128; echo asset.png ;;
+        "lfs fsck") return 0 ;;
+    esac
+}
+if [[ $MODE == list-fail ]]; then gitc() { return 128; }; list_lfs_files out; echo "not reached"; exit 0; fi
+lfs_policy
+LFS
+    run_lfs() { bash "$T/lfs.sh" "$src/scripts/validate" "$1" "$d"; }
+    says() { local out rc=0; out=$(run_lfs "$1" 2>&1) || rc=$?; [[ $rc -ne 0 && $out == *"$2"* ]] && ok "lfs-errors: $1 fails with '$2'" || bad "lfs-errors: $1" "rc=$rc $out"; }
+    printf '\x89PNG\0\0data' > "$d/asset.png"
+    expect "lfs-errors: hydrated asset passes" run_lfs ok
+    says ls-fail "git lfs ls-files failed"
+    says list-fail "git lfs ls-files failed in the candidate checkout"
+    printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 1\n' 0 > "$d/asset.png"
+    says pointer "still a pointer"
+    rm -f "$d/asset.png"
+    says missing "missing or unreadable"
+    printf 'x' > "$d/asset.png"; chmod 000 "$d/asset.png"
+    says unreadable "missing or unreadable"
+    chmod 600 "$d/asset.png"
+}
+
+scenario_diagnostics() {
+    cat > "$T/diag.sh" <<'DIAG'
+set -uo pipefail
+export BEVY_VALIDATE_LIB=1
+. "$1"
+set +e
+case $2 in
+    deny) cargo() { return 1; }; stage deny deny_check ;;
+    holder) CI_ROOT=$3; describe_lock_holder ;;
+esac
+DIAG
+    expect_fail "diagnostics: a failing cargo deny fails the stage (fail closed)" bash "$T/diag.sh" "$src/scripts/validate" deny
+    mkdir -p "$T/diag-root"
+    echo 'pid 999999999 since then' > "$T/diag-root/lock.info"
+    local out; out=$(bash "$T/diag.sh" "$src/scripts/validate" holder "$T/diag-root")
+    [[ $out == *"stale metadata"* ]] && ok "diagnostics: dead lock holder is reported as stale" || bad "diagnostics: stale holder" "$out"
+    echo "pid $$ since then" > "$T/diag-root/lock.info"
+    out=$(bash "$T/diag.sh" "$src/scripts/validate" holder "$T/diag-root")
+    [[ $out == "pid $$ since then" ]] && ok "diagnostics: live lock holder is reported as is" || bad "diagnostics: live holder" "$out"
 }
 
 scenario_lfs_asset_change() {
@@ -477,7 +620,7 @@ scenario_harness() {
     [[ ! -e $T/harness-probe/work ]] && ok "harness: no fixture was built for an unknown scenario" || bad "harness: fixture built despite unknown scenario"
 }
 
-ALL=(setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout concurrent warm feature-graph timeout cache-prune lfs-asset-change harness)
+ALL=(setup cold positive lfs-transport fmt lint test missing-lfs invalid-ref multi-ref deletion dirty-vs-committed spy lfs-fail missing-tool interrupt stale-checkout concurrent warm feature-graph timeout cache-prune retention receipts lfs-errors diagnostics lfs-asset-change harness)
 run=("$@"); [[ ${#run[@]} -gt 0 ]] || run=("${ALL[@]}")
 # Reject unknown scenario names before running (or building) anything.
 for s in "${run[@]}"; do

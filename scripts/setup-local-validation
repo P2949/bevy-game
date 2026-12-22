@@ -53,6 +53,7 @@ fi
 if ((${#conflicts[@]})) && [[ $current != .githooks ]]; then
     printf 'setup-local-validation: unrelated hooks in %s would be bypassed by core.hooksPath:\n' "$hooks_dir" >&2
     printf '  %s\n' "${conflicts[@]}" >&2
+    echo "setup-local-validation: note: after a git-lfs upgrade, genuine hooks written by the OLDER git-lfs no longer match byte for byte; check them, then remove them (or refresh with git lfs update --force) before rerunning" >&2
     die "move them into .githooks deliberately, then rerun"
 fi
 

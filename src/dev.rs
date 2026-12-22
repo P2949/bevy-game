@@ -9,7 +9,10 @@
 //!   does not exercise the OS keyboard/seat path, and a triggered audio cue is not the same as
 //!   audible playback. Exit status is 0 only if every assertion held.
 
-use crate::player::Player;
+use crate::{
+    feedback::BlipCue,
+    player::{MoveIntent, Player},
+};
 use bevy::{
     app::AppExit,
     dev_tools::{
@@ -20,16 +23,18 @@ use bevy::{
     ui_render::GlobalUiDebugOptions,
 };
 
-/// Minimum forward (-Z) travel the default smoke must observe after holding W for 60 frames.
-const MIN_FORWARD_TRAVEL: f32 = 0.5;
+/// Simulation time W must drive the player before it is released.
+const HOLD_SECS: f32 = 0.75;
+/// Allowed relative error between travelled distance and `speed * time`.
+const TRAVEL_TOLERANCE: f32 = 0.02;
 /// Sideways drift tolerated while only W is held.
 const MAX_SIDEWAYS_DRIFT: f32 = 0.01;
 
 /// Scripted smoke modes selected by `BEVY_GAME_SMOKE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmokeMode {
-    /// `1` or `move`: hold W, tap Space; assert the player moved forward and the audio cue was
-    /// triggered in-app (not that it was audible).
+    /// `1` or `move`: hold W for a fixed simulation time, tap Space; assert the travel matches the
+    /// player speed and the Space cue was triggered in-app (not that it was audible).
     Move,
     /// `inspector`: F12, select Beacon, expand Player, click the `speed` field, type, and assert
     /// the reflected `Player.speed` changed. COORDINATE-BASED: the field position (1188, 284)
@@ -80,6 +85,9 @@ impl Plugin for DevToolsPlugin {
                         Update,
                         (smoke_driver, synthetic_input::write_due_input).chain(),
                     );
+                if mode == SmokeMode::Move {
+                    app.add_systems(PostUpdate, measure_movement);
+                }
             }
             Err(message) => {
                 app.insert_resource(SmokeRejected(message))
@@ -106,6 +114,8 @@ struct SmokeState {
     start_translation: Option<Vec3>,
     start_speed: Option<f32>,
     audio_triggered: bool,
+    moving_secs: f32,
+    released_frame: Option<u32>,
 }
 
 impl SmokeState {
@@ -116,6 +126,8 @@ impl SmokeState {
             start_translation: None,
             start_speed: None,
             audio_triggered: false,
+            moving_secs: 0.0,
+            released_frame: None,
         }
     }
 }
@@ -124,12 +136,17 @@ fn send(world: &mut World, code: KeyCode, action: KeyAction) {
     synthetic_input::key(world, None, code, None, None, action).expect("synthetic key");
 }
 
+/// `BEVY_GAME_SMOKE_KEEP` is honoured only when it is exactly `1`.
+fn keep_running(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 /// Report the verdict and exit (0 on success, 1 on failure). `BEVY_GAME_SMOKE_KEEP=1` leaves a
 /// passing app running so an external observer can capture it.
 fn finish(world: &mut World, ok: bool, what: &str) {
     if ok {
         info!("SMOKE PASS: {what}");
-        if std::env::var_os("BEVY_GAME_SMOKE_KEEP").is_none() {
+        if !keep_running(std::env::var("BEVY_GAME_SMOKE_KEEP").ok().as_deref()) {
             world.write_message(AppExit::Success);
         }
     } else {
@@ -165,22 +182,90 @@ fn smoke_driver(world: &mut World) {
     }
 }
 
-/// Hold W for 60 frames, tap Space, then assert movement and the in-app audio trigger.
+/// Frame on which W is pressed.
+const PRESS_FRAME: u32 = 30;
+/// Give up if the hold time has not accumulated after this many frames.
+const MAX_HOLD_FRAMES: u32 = 20_000;
+
+/// Accumulate the simulation time during which the keyboard intent actually drove movement.
+/// Runs in `PostUpdate`, so it sees the intent and delta that `Update` just applied.
+fn measure_movement(time: Res<Time>, intent: Res<MoveIntent>, mut state: ResMut<SmokeState>) {
+    if intent.0 != Vec2::ZERO {
+        state.moving_secs += time.delta_secs();
+    }
+}
+
+/// Displacement must match `speed * simulated time`, independent of the frame rate.
+fn move_verdict(delta: Vec3, speed: f32, moving_secs: f32) -> Result<(), String> {
+    if moving_secs < HOLD_SECS {
+        return Err(format!(
+            "W drove movement for only {moving_secs:.3}s of simulation time (need {HOLD_SECS})"
+        ));
+    }
+    let expected = speed * moving_secs;
+    if (-delta.z - expected).abs() > expected * TRAVEL_TOLERANCE
+        || delta.x.abs() > MAX_SIDEWAYS_DRIFT
+    {
+        return Err(format!(
+            "expected forward travel {expected:.3} ({speed} m/s for {moving_secs:.3}s), got dz={:.3} dx={:.3}",
+            delta.z, delta.x
+        ));
+    }
+    Ok(())
+}
+
+fn blip_cues(world: &mut World) -> usize {
+    let mut cues = world.query_filtered::<(), (With<BlipCue>, With<AudioPlayer>)>();
+    cues.iter(world).count()
+}
+
+/// Hold W for a measured simulation duration, tap Space, then assert travel and the Space cue.
 fn smoke_move(world: &mut World, frame: u32) {
-    match frame {
-        30 => send(world, KeyCode::KeyW, KeyAction::Press),
-        90 => send(world, KeyCode::KeyW, KeyAction::Release),
-        100 => send(world, KeyCode::Space, KeyAction::Tap { hold: 3 }),
-        101..=140 => {
-            let mut players = world.query::<&AudioPlayer>();
-            if players.iter(world).next().is_some() {
+    if frame < PRESS_FRAME {
+        return;
+    }
+    if frame == PRESS_FRAME {
+        send(world, KeyCode::KeyW, KeyAction::Press);
+        return;
+    }
+    let (released, moving_secs) = {
+        let state = world.resource::<SmokeState>();
+        (state.released_frame, state.moving_secs)
+    };
+    let Some(released) = released else {
+        if moving_secs >= HOLD_SECS {
+            send(world, KeyCode::KeyW, KeyAction::Release);
+            world.resource_mut::<SmokeState>().released_frame = Some(frame);
+        } else if frame > PRESS_FRAME + MAX_HOLD_FRAMES {
+            finish(
+                world,
+                false,
+                "W never accumulated the required movement time",
+            );
+        }
+        return;
+    };
+    match frame - released {
+        10 => {
+            if blip_cues(world) != 0 {
+                finish(world, false, "a Space cue existed before Space was pressed");
+                return;
+            }
+            send(world, KeyCode::Space, KeyAction::Tap { hold: 3 });
+        }
+        11..=50 => {
+            if blip_cues(world) > 0 {
                 world.resource_mut::<SmokeState>().audio_triggered = true;
             }
         }
-        160 => {
-            let (start, audio) = {
+        60 => {
+            let (start, audio, moving_secs) = {
                 let state = world.resource::<SmokeState>();
-                (state.start_translation, state.audio_triggered)
+                (
+                    state.start_translation,
+                    state.audio_triggered,
+                    state.moving_secs,
+                )
             };
             let (Some(start), Some((now, speed))) = (start, player_snapshot(world)) else {
                 finish(world, false, "no player entity");
@@ -188,27 +273,19 @@ fn smoke_move(world: &mut World, frame: u32) {
             };
             let delta = now - start;
             info!(
-                "SMOKE RESULT: beacon dz={:.2} dx={:.3} z={:.2} speed={speed} audio_cue_triggered={audio} \
-                 (trigger only; audibility is not verified)",
+                "SMOKE RESULT: beacon dz={:.2} dx={:.3} z={:.2} speed={speed} moving_secs={moving_secs:.3} \
+                 space_cue_triggered={audio} (trigger only; audibility is not verified)",
                 delta.z, delta.x, now.z
             );
-            let moved = delta.z < -MIN_FORWARD_TRAVEL && delta.x.abs() < MAX_SIDEWAYS_DRIFT;
-            if !moved {
-                finish(
-                    world,
-                    false,
-                    &format!(
-                        "expected forward travel > {MIN_FORWARD_TRAVEL}, got dz={:.3} dx={:.3}",
-                        delta.z, delta.x
-                    ),
-                );
+            if let Err(why) = move_verdict(delta, speed, moving_secs) {
+                finish(world, false, &why);
             } else if !audio {
-                finish(world, false, "Space did not spawn an AudioPlayer");
+                finish(world, false, "Space did not spawn the tagged blip cue");
             } else {
                 finish(
                     world,
                     true,
-                    "player moved forward and the audio cue was triggered in-app",
+                    "player moved at its speed and Space triggered the blip cue in-app",
                 );
             }
         }
@@ -393,5 +470,26 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn keep_running_requires_exactly_one() {
+        assert!(keep_running(Some("1")));
+        for no in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+            assert!(!keep_running(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn move_verdict_is_based_on_simulation_time_not_frames() {
+        let travel = |z: f32| Vec3::new(0.0, 0.0, -z);
+        assert!(move_verdict(travel(3.0), 4.0, 0.75).is_ok());
+        assert!(move_verdict(travel(6.0), 4.0, 1.5).is_ok());
+        // Too short a hold, too little or too much travel, sideways drift, no movement.
+        assert!(move_verdict(travel(2.0), 4.0, 0.5).is_err());
+        assert!(move_verdict(travel(1.0), 4.0, 0.75).is_err());
+        assert!(move_verdict(travel(4.0), 4.0, 0.75).is_err());
+        assert!(move_verdict(Vec3::new(0.5, 0.0, -3.0), 4.0, 0.75).is_err());
+        assert!(move_verdict(Vec3::ZERO, 4.0, 0.0).is_err());
     }
 }

@@ -16,24 +16,45 @@
 `scripts/validate cache-report` lists per-repository CI state under `$BEVY_CI_BASE`
 (default `~/Development/Bevy/.local-ci`).
 
+Two environment keys are retained, each recorded as `<key> <commit>`, written atomically under the lock:
+
+- `protected-key`: the owner-selected baseline. Set it with `scripts/validate cache-protect REV`
+  (REV must have a PASS receipt and its cache must still exist). Nothing else moves it.
+- `last-pass-key`: written only after a qualification's verdict is `PASS`. A failed, killed or
+  timed-out run never changes it.
+
 `scripts/validate cache-prune` is a dry run by default.
 
-- `cache-prune --yes` deletes only **obsolete** environment-key target directories, that is every
-  `target/<key>` except the key recorded in `current-key` by the most recent qualification. The warm
-  cache is kept. It refuses to run if no current key has been recorded yet.
-- `cache-prune --all --yes` is an explicit **full purge** of every key, including the current one.
-  The next qualification is then cold (roughly 20 minutes on 12 cores, about 33 GB of disk).
+- `cache-prune --yes` deletes every `target/<key>` except those two. It refuses, deleting nothing,
+  if there is no protected key, if the metadata is malformed, or if the protected key has no cache
+  directory. After a `flake.lock` or toolchain change, run `cache-protect` again for the new baseline.
+- `cache-prune --all --yes` is an explicit **full purge**, including both retained keys. The next
+  qualification is then cold (roughly 20 minutes on 12 cores, about 33 GB of disk).
 
 The cache is a build cache only.
+
+### Receipts
+
+Each run gets its own `logs/<time>-<sha>.<random>/` directory. The receipt is written as
+`receipt.partial.txt` and renamed to `receipt.txt` once it has a `verdict=` line. `stages_exit=0`
+only means the stages ran cleanly; `verdict=PASS` also requires the candidate's HEAD and clean tree
+to be unchanged. A directory with only a partial receipt is a run that was killed.
 
 ### Timeouts, locking and cleanup
 
 - Each qualification (environment-key shell, checkout hydration and all stages) runs in its own
-  process group. `BEVY_CI_TIMEOUT` (default 14400 s) bounds the whole of it. On timeout, on
-  `INT`/`TERM`/`HUP`, or on any other exit, the entire group (nix, cargo, rustc, ...) is killed
-  *before* the CI worktree is removed and the lock is released.
-- A second push waits for the per-repository lock, announces the holder on stderr and gives up after
-  `BEVY_CI_LOCK_TIMEOUT` seconds (default 1800, enough for a cold run).
+  process group. The worker reports ready once it leads that group, and only then is the
+  `BEVY_CI_TIMEOUT` timer (default 14400 s, positive whole seconds, checked before anything starts)
+  armed. On timeout, on `INT`/`TERM`/`HUP`, or on any other exit, the entire group (nix, cargo,
+  rustc, ...) is killed *before* the CI worktree is removed and the lock is released.
+- A second push waits for the per-repository lock, announces the holder on stderr (flagging metadata
+  whose process is gone) and gives up after `BEVY_CI_LOCK_TIMEOUT` seconds (default 1800).
+
+### Git LFS upgrades
+
+`scripts/setup-local-validation` accepts only hooks byte-identical to what the installed `git-lfs`
+generates. After a `git-lfs` upgrade, genuine hooks written by the older version can be refused:
+check them, then remove them (or `git lfs update --force`) and rerun.
 
 ### Network assumptions
 
@@ -45,8 +66,11 @@ The cache is a build cache only.
 
 ### Smoke tests (`BEVY_GAME_SMOKE`)
 
-Values: `1`/`move`, `inspector`, `toggles`. Anything else exits 2 before a window is created. The
-modes assert their results (forward travel, an actual `Player.speed` change, the resulting toggle
+Values: `1`/`move`, `inspector`, `toggles`. Anything else exits 2 before a window is created.
+`BEVY_GAME_SMOKE_KEEP` keeps a passing app running only when it is exactly `1`. The `move` mode
+holds W for 0.75 s of simulation time and compares travel with `speed * time`, and looks for the
+entity Space itself spawns. The
+modes assert their results (travel, an actual `Player.speed` change, the resulting toggle
 state) and exit non-zero on failure. They inject *synthetic in-app* input: this does not prove the OS
 keyboard path, and "audio cue triggered" is not "audible". The `inspector` mode clicks a fixed point
 (1188, 284) valid for the default 1280x800 window and this Bevy pin; treat a failure on another layout
