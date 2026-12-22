@@ -75,11 +75,11 @@ switch; this work did not touch it, and `origin/main` now needs that branch merg
 | bd5bfcd | Terminal `gdb` on the windowed binary: breakpoint in `step_position`, `bt`, `info args` | headless sway | PASS (hit on thread "Compute Task Pool") | `E/logs/gdb-windowed.log` |
 | bd5bfcd | GDB from the Zed GUI (`.zed/debug.json`) | manual | NOT RUN (manual) | n/a |
 | bd5bfcd | `codelldb` found on the project PATH; DAP `initialize` over TCP | shell | PASS: `success:true`, no nix-ld, no store path | `E/logs/codelldb.out` |
-| bd5bfcd | CodeLLDB debugging from Zed | manual | NOT RUN (manual). Candidate setting `"dap": {"CodeLLDB": {"binary": "codelldb"}}`, unverified, so not added | n/a |
+| bd5bfcd | CodeLLDB debugging from Zed | manual | OWNER-ACCEPTED EXCEPTION for CodeLLDB GUI discovery (optional item). NOT RUN (manual). Candidate setting `"dap": {"CodeLLDB": {"binary": "codelldb"}}`, unverified, so not added | n/a |
 | bd5bfcd | `scripts/capture` under XWayland, held PrintScreen (2 s; 0.6 s was too short) | headless sway | PASS: `bevy-game_frame1746.rdc`, 21.6 MB, RADV, no validation layer | `E/diagnostics/` |
 | bd5bfcd | Replay via qrenderdoc's `renderdoc` Python API | headless sway | PASS with a caveat: driver Vulkan, `degraded=false`, 329 actions, 14 textures, 163 buffers, **0 replay debug messages**. No Vulkan validation layer was active at capture, so this is not evidence of zero validation errors | `E/diagnostics/rd-diag.json` |
 | bd5bfcd | `perf stat -e task-clock,cycles,instructions -- true` | shell | PASS for user-space counters (`perf_event_paranoid=2`) | `E/logs/perf-stat.txt` |
-| bd5bfcd | `perf stat -a -e cycles` and `cycles:k` | shell | BLOCKED: "Access to performance monitoring and observability operations is limited." (verbatim in log); sysctls not changed | `E/logs/perf-stat.txt` |
+| bd5bfcd | `perf stat -a -e cycles` and `cycles:k` | shell | OWNER-ACCEPTED EXCEPTION (optional item; still not passing). BLOCKED: "Access to performance monitoring and observability operations is limited." (verbatim in log); sysctls not changed | `E/logs/perf-stat.txt` |
 | bd5bfcd | `mangohud --version` | shell | PASS (0.8.3) | transcript |
 | bd5bfcd | `mangohud target/debug/bevy-game` | headless sway, Wayland and X11 | FAIL: the wrapper (LD_PRELOAD shim) segfaults the game ("dumped core"); not investigated further. Without MangoHud the game exits 0 | `E/logs/mangohud-run.log`, `mh-x11.log` |
 | bd5bfcd | `MANGOHUD=1` Vulkan layer only (no wrapper) | headless sway, X11 | game exit 0, MangoHud initialised; overlay and CSV log not verified | `E/logs/mh-layer.log`, `mh-gdb.log` |
@@ -89,6 +89,36 @@ switch; this work did not touch it, and `origin/main` now needs that branch merg
 | b2e8761 | `git push` pre-push gate (`validate push-gate`) | terminal | PASS (`faacf56..b2e8761`) | `E/receipts/game-push-gate-b2e8761/` |
 | NixosConf 81aecdf (deploy branch) | `./scripts/validate affected` | terminal | PASS (exit 0); the deployed generation 169 is this commit, not merge 8e43fa1 (documented deviation) | `E/receipts/nixosconf/81aecdf/affected.json` |
 | n/a | Zed 1.22.0 (unstable) rather than 1.25.3 (stable) | n/a | OWNER-ACCEPTED EXCEPTION (the plan states it) | PLAN.md section 1 |
+
+## Closeout (2026-12-22)
+
+Booted generation during these checks: 167 (26.05). Generation 169 (`81aecdf`) is the boot default and
+has not been booted yet. "headless" means an isolated headless sway, never the live seat.
+
+| commit | generation | session | command | status | receipt/log |
+|---|---|---|---|---|---|
+| NixosConf 1722f5c | 167 booted | terminal, build-only | `./scripts/validate full` (no switch) | PASS | `E/receipts/nixosconf/1722f5c/full.json` |
+| NixosConf 1722f5c | n/a | terminal | Vulkan loader/ICD/layer provenance, 26.11 vs 26.05 vs devShell | RECORDED | `E/vulkan-provenance-2026-12-22.md` |
+| NixosConf 1722f5c | n/a | terminal | game devShell `vulkaninfo` against the 26.11 RADV ICD | FAIL: needs `GLIBC_2.44`, devShell has 2.42; no drivers found. Resolve before activating 26.11 | same |
+| NixosConf 81aecdf | 169 | terminal | backup ref `refs/backup/deploy-bevy-on-research-81aecdf` and git bundle | DONE (local only) | `E/deploy-bevy-on-research-81aecdf.bundle` |
+| NixosConf 66bc71d | n/a | terminal | zed.nix rust-analyzer comment (branch `fix/zed-rust-analyzer-comment`) | committed locally, comment only, not qualified or merged | git |
+| 91e1a7a | 167 booted | terminal | `./scripts/test-hooks` | PASS: 28 scenarios, 146 checks, 0 failures | `E/logs/test-hooks-91e1a7a.log` |
+| 91e1a7a | 167 booted | terminal | `BEVY_CI_DYNAMIC_BUILD=1 ./scripts/validate full 91e1a7a` | PASS, `build-dynamic PASS`, `verdict=PASS` | `E/receipts/game-dynamic-full-91e1a7a/` |
+| 91e1a7a | 167 booted | headless, X11 | `BEVY_GAME_SMOKE=move` (travel vs simulation time, tagged Space cue) | PASS (audibility not verified) | `E/logs/smoke-91e1a7a-move.log` |
+| 91e1a7a | 167 booted | headless, X11 | `BEVY_GAME_SMOKE=toggles` | PASS | `E/logs/smoke-91e1a7a-toggles.log` |
+| 91e1a7a | 167 booted | headless, X11 | `BEVY_GAME_SMOKE=inspector` (layout-specific coordinates) | PASS | `E/logs/smoke-91e1a7a-inspector.log` |
+| 91e1a7a | 167 booted | headless, X11 | `bevy-game` toggles smoke, no MangoHud / `MANGOHUD=1` / `mangohud` wrapper, 5 runs each | PASS 5/5 each | `E/logs/mangohud-triage-2026-12-22/mh3m-x11-*` |
+| 91e1a7a | 167 booted | headless, Wayland | same, no MangoHud | PASS 5/5 | `.../mh3m-wayland-none-*` |
+| 91e1a7a | 167 booted | headless, Wayland | same, `mangohud` wrapper | FAIL 0/5 (exit 139 at shutdown) | `.../mh3m-wayland-wrapper-*`, `mh3-wayland-backtrace.txt` |
+| 91e1a7a | 167 booted | headless, Wayland | same, `MANGOHUD=1` layer | FAIL 0/5 (exit 139 at shutdown). The earlier layer-route PASS holds for X11 only | `.../mh3m-wayland-layer-*` |
+| n/a | 167 booted | headless, Wayland | `vkcube --wsi wayland`: none / layer / wrapper | PASS / FAIL (139) / FAIL (139) | `.../mh3-vkcube-wl-*`, `mh3-vkcube-backtrace.txt` |
+| n/a | 167 booted | headless, X11 | `vkcube`: none / layer / wrapper | PASS / PASS / PASS | `.../mh3-vkcube-*` |
+| n/a | n/a | headless, Wayland | 26.11 closure's `vkcube` with its MangoHud 0.8.4 wrapper | FAIL (139); without MangoHud PASS | `.../mh3-vkcube-2611-*` |
+
+MangoHud triage: the backtrace is `wl_proxy_destroy` from `wayland_data_unref` from
+`overlay_DestroySurfaceKHR` inside `libMangoHud.so`, on surface destruction. It reproduces without the
+game, so it is a MangoHud Wayland teardown bug (0.8.3 and 0.8.4). No configuration was changed and
+nothing was filed upstream.
 
 ## Manual-only (not performed by the agent)
 
@@ -101,7 +131,5 @@ switch; this work did not touch it, and `origin/main` now needs that branch merg
 
 ## Resume note (reboot gate)
 
-Generation 169 is active and was not rebooted. To verify root-reset persistence: reboot, then check
-that `~/.cargo/registry`, `~/.cargo/git` and `~/.local/share/zed` are again bind mounts from
-`/@persist/home/p2949/...` and that `du -sh ~/.cargo/registry` is still ~794 MB. Roll back with
-generation 168 (`/nix/store/nb41nrbdgwb4497kxj3h6rvh4xnsk6kq-nixos-system-desktop-26.05.20261025.1f607aa`).
+Generation 169 is the boot default and has not been booted (the running boot is 167). See
+`E/RESUME.md` for the post-reboot and manual-seat checks. Rollback is generation 168.
