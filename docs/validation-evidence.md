@@ -121,6 +121,29 @@ MangoHud triage: the backtrace is `wl_proxy_destroy` from `wayland_data_unref` f
 game, so it is a MangoHud Wayland teardown bug (0.8.3 and 0.8.4). No configuration was changed and
 nothing was filed upstream.
 
+## Graphics pin for NixOS 26.11 (2026-12-22)
+
+Game branch `fix/graphics-pin-26.11`, commit `d2870f2`. Booted generation 167, running system 169 (switched live).
+Host driver is Mesa 26.2.6; "26.11 ICD" is mesa-26.3.2 from the NixosConf candidate through a per-command
+`VK_DRIVER_FILES`. Smoke results are read from the `SMOKE PASS` line: `main()` discards `AppExit`, so a
+failing smoke exits 0. Rows before the commit ran on a tree with identical `flake.nix` and `flake.lock`.
+Logs are under `E/logs/rev6/`.
+
+| Commit | Generation | Session | Command | Status | Log |
+|---|---|---|---|---|---|
+| 8e2ad3e | 169 | terminal | devShell `vulkaninfo --summary`, 26.11 ICD | FAIL as expected (libLLVM needs GLIBC_2.44) | `p1.1-vulkaninfo-2611.log` |
+| 8e2ad3e | 169 | headless, X11 and Wayland | toggles smoke, 26.11 ICD, old pin | PASS (Mesa 26.3.2): the game itself already worked | `p1.1-smoke-toggles-2611-*.log` |
+| d2870f2 tree | 169 | terminal | devShell `vulkaninfo --summary`, host and 26.11 ICD | PASS (RADV, 26.2.6 and 26.3.2) | `p1.3-vulkaninfo-*.log` |
+| d2870f2 tree | 169 | headless 1280x800, X11 | `move`, `toggles`, `inspector` smokes, both drivers | PASS 6/6 | `p1.3-smoke-*.log` |
+| d2870f2 tree | 169 | headless 1920x1080, X11 | `inspector` smoke, both drivers | FAIL (fixed click coordinates assume 1280x800) | `1920x1080-inspector-fail/` |
+| d2870f2 tree | 169 | headless, X11 | `scripts/vk-validate cargo dev-static`, both drivers, layer 1.4.363 inserted | PASS, 0 validation messages (synchronisation validation not enabled) | `p1.3-vkvalidate-*.log` |
+| d2870f2 tree | 169 | headless, X11 | `scripts/capture` (RenderDoc 1.47), frame triggered through TargetControl | PASS, capture written on both drivers | `p1.3-capture-*.log`, `captures-*/` |
+| d2870f2 tree | 169 | headless, X11 | replay through the `renderdoc` Python API | PASS: 329 actions, `degraded=false`, 0 messages (no validation layer active) | `p1.3-replay-*.json` |
+| d2870f2 tree | n/a | headless | PrtScrn key triggers a capture | NOT RUN (manual): injected keys never reached RenderDoc, also with the old 1.44 pin | `p1.3-capture-control-144.log` |
+| d2870f2 | 169 | terminal | `scripts/test-hooks` | PASS: 28 scenarios, 146 checks, 0 failures | `p1.5-test-hooks-d2870f2.log` |
+| d2870f2 | 169 | terminal | `BEVY_CI_DYNAMIC_BUILD=1 ./scripts/validate full d2870f2` | PASS, `build-dynamic PASS`, `verdict=PASS` | `E/receipts/game-dynamic-full-d2870f2/` |
+| d2870f2 | 169 | terminal | `scripts/validate cache-protect d2870f2`, then `cache-prune` dry run | PASS; dry run would delete 39 GB (old key), not applied | `p1.5-cache-*.log` |
+
 ## Manual-only (not performed by the agent)
 
 - Audible PipeWire blip (an in-app trigger is asserted; audibility is not).
