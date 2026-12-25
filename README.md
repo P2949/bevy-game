@@ -67,8 +67,8 @@ AI is disabled globally; Rust toolchain/rust-analyzer come only from the Nix she
 
 ## Debugging
 
-GDB on the static dev build is the supported baseline (`.zed/debug.json`, or `gdb target/debug/bevy-game`
-from a terminal). CodeLLDB status is recorded in `docs/validation-evidence.md`. Pausing at a
+GDB on the static dev build is the supported baseline (`.zed/debug.json`, or
+`BEVY_ASSET_ROOT="$PWD" gdb target/debug/bevy-game` from a terminal; without the variable no asset loads). CodeLLDB status is recorded in `docs/validation-evidence.md`. Pausing at a
 breakpoint stalls rendering and the window; that is expected.
 
 ## Graphics
