@@ -10,15 +10,18 @@
       "format_on_save": "on",
       "formatter": {
         "external": {
-          "command": "rustfmt",
-          "arguments": ["--edition", "2024", "--emit", "stdout"]
+          "command": "/usr/bin/env",
+          "arguments": ["direnv", "exec", ".", "rustfmt", "--edition", "2024", "--emit", "stdout"]
         }
       }
     }
   },
   "lsp": {
     "rust-analyzer": {
-      "binary": { "ignore_system_version": false },
+      "binary": {
+        "path": "/usr/bin/env",
+        "arguments": ["direnv", "exec", ".", "rust-analyzer"]
+      },
       "initialization_options": {
         "cargo": {
           "features": ["dev", "fast-link"],
