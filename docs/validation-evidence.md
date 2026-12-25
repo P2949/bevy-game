@@ -157,3 +157,20 @@ Logs are under `E/logs/rev6/`.
 
 Generation 169 is the boot default and has not been booted (the running boot is 167). See
 `E/RESUME.md` for the post-reboot and manual-seat checks. Rollback is generation 168.
+
+## NixOS 26.11 acceptance and owner checks (2026-12-24 and 2026-12-25)
+
+Generation 170, NixosConf `8ae045f`, live Hyprland 0.57.2 session. `E/` as above; logs are under `E/logs/rev7/`.
+
+| Check | Status | Log |
+|---|---|---|
+| Two reboot / root-reset cycles: services, limits, LACT, Vulkan (host, shell, 32-bit), persisted caches | PASS both | `p5.3-cycle1.log`, `p5.3-cycle2.log` |
+| GPU regression: Eff0, GameMode, 785 s load (junction 80 °C, memory 74 °C), session input | PASS | `p4.3-gpu.log` |
+| Zed 1.32.0 rust-analyzer before the `direnv exec` change | FAIL: downloaded binary, `rustfmt` not found | `p5-zed-rust-analyzer.log` |
+| rust-analyzer and rustfmt through `direnv exec .`, format-on-save, inlay hints | PASS (owner observed) | same |
+| Zed GDB before the `BEVY_ASSET_ROOT` change | FAIL: no asset loaded; the adapter's `env` key removed the display | `p5-owner.log` |
+| Zed GDB through `/usr/bin/env`: breakpoint and assets | PASS (owner observed) | same |
+| `cargo dev` on Wayland: WASD and audible blip; `blip.ogg` in Audacity; Zen tab from the 21 Dec incident | PASS (owner observed) | same |
+| `scripts/capture` with manual PrtScrn, replay in qrenderdoc | PASS (owner observed) | same |
+
+This supersedes the "Manual-only" list above, except CodeLLDB from the Zed GUI, which remains not run.
