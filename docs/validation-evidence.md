@@ -155,8 +155,8 @@ Logs are under `E/logs/rev6/`.
 
 ## Resume note (reboot gate)
 
-Generation 169 is the boot default and has not been booted (the running boot is 167). See
-`E/RESUME.md` for the post-reboot and manual-seat checks. Rollback is generation 168.
+Historical, as of 2026-12-22: generation 169 was the boot default and had not been booted (the running boot was
+167). Superseded by the sections below. `E/RESUME.md` holds the current state.
 
 ## NixOS 26.11 acceptance and owner checks (2026-12-24 and 2026-12-25)
 
@@ -174,3 +174,16 @@ Generation 170, NixosConf `8ae045f`, live Hyprland 0.57.2 session. `E/` as above
 | `scripts/capture` with manual PrtScrn, replay in qrenderdoc | PASS (owner observed) | same |
 
 This supersedes the "Manual-only" list above, except CodeLLDB from the Zed GUI, which remains not run.
+
+The owner checks above were made before the commits that followed them; no log binds them to an exact game commit.
+
+## Runtime-failure test on `cd9c445` and generation 171 (2026-12-25)
+
+`failure_in_the_running_app_exits_non_zero` is ignored by `validate`, so it was run on its own from a clean clone of
+`cd9c445` on an isolated headless sway, Wayland. Logs are under `E/logs/rev7/failure-test-cd9c445/`.
+
+| Check | Status | Log |
+|---|---|---|
+| Run 1 (X11) and run 2 (Wayland), with a helper script pointing at a pre-26.11 sway | FAIL: the game panicked choosing a present mode, before the check | `test-run1-x11-no-dri3.log`, `test-run2-wayland.log` |
+| Run 3, current sway, Wayland: exit code 1 and `SMOKE FAIL` | PASS (1 passed) | `test-run3-wayland.log` |
+| Generation 171 (NixosConf `8499ba5`): one boot, 0 failed units, scrub guard attached | PASS | `scrub-fix-boot/post-reboot.log` |
