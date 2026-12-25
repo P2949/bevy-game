@@ -43,6 +43,8 @@ pub enum SmokeMode {
     Inspector,
     /// `toggles`: F3, F1, F4 in turn; assert the resulting debug-tool state.
     Toggles,
+    /// `fail`: report a failure after 120 frames, to check that it reaches the exit status.
+    Fail,
 }
 
 /// Parse `BEVY_GAME_SMOKE`. `None` (unset) disables smoke; unknown values are an error.
@@ -52,8 +54,9 @@ pub fn parse_smoke_mode(value: Option<&str>) -> Result<Option<SmokeMode>, String
         Some("1") | Some("move") => Ok(Some(SmokeMode::Move)),
         Some("inspector") => Ok(Some(SmokeMode::Inspector)),
         Some("toggles") => Ok(Some(SmokeMode::Toggles)),
+        Some("fail") => Ok(Some(SmokeMode::Fail)),
         Some(other) => Err(format!(
-            "unknown BEVY_GAME_SMOKE value {other:?} (expected 1, move, inspector or toggles)"
+            "unknown BEVY_GAME_SMOKE value {other:?} (expected 1, move, inspector, toggles or fail)"
         )),
     }
 }
@@ -179,6 +182,12 @@ fn smoke_driver(world: &mut World) {
         SmokeMode::Move => smoke_move(world, frame),
         SmokeMode::Inspector => smoke_inspector(world, frame),
         SmokeMode::Toggles => smoke_toggles(world, frame),
+        SmokeMode::Fail => {
+            // Not earlier: exiting while pipelines still compile can segfault in teardown.
+            if frame == 120 {
+                finish(world, false, "requested by BEVY_GAME_SMOKE=fail");
+            }
+        }
     }
 }
 
@@ -197,6 +206,14 @@ fn measure_movement(time: Res<Time>, intent: Res<MoveIntent>, mut state: ResMut<
 
 /// Displacement must match `speed * simulated time`, independent of the frame rate.
 fn move_verdict(delta: Vec3, speed: f32, moving_secs: f32) -> Result<(), String> {
+    if !(delta.is_finite() && speed.is_finite() && moving_secs.is_finite()) {
+        return Err(format!(
+            "non-finite measurement: delta={delta} speed={speed} moving_secs={moving_secs}"
+        ));
+    }
+    if speed <= 0.0 {
+        return Err(format!("Player.speed is {speed}; travel proves nothing"));
+    }
     if moving_secs < HOLD_SECS {
         return Err(format!(
             "W drove movement for only {moving_secs:.3}s of simulation time (need {HOLD_SECS})"
@@ -205,13 +222,20 @@ fn move_verdict(delta: Vec3, speed: f32, moving_secs: f32) -> Result<(), String>
     let expected = speed * moving_secs;
     if (-delta.z - expected).abs() > expected * TRAVEL_TOLERANCE
         || delta.x.abs() > MAX_SIDEWAYS_DRIFT
+        || delta.y.abs() > MAX_SIDEWAYS_DRIFT
     {
         return Err(format!(
-            "expected forward travel {expected:.3} ({speed} m/s for {moving_secs:.3}s), got dz={:.3} dx={:.3}",
-            delta.z, delta.x
+            "expected forward travel {expected:.3} ({speed} m/s for {moving_secs:.3}s), got dz={:.3} dx={:.3} dy={:.3}",
+            delta.z, delta.x, delta.y
         ));
     }
     Ok(())
+}
+
+/// The edit must leave a usable speed that contains the typed digit. Where the cursor lands inside
+/// the field is not asserted (4.0 with a typed 9 can read 94 or 49).
+fn inspector_verdict(before: f32, after: f32) -> bool {
+    after.is_finite() && after > 0.0 && after != before && after.to_string().contains('9')
 }
 
 fn blip_cues(world: &mut World) -> usize {
@@ -352,7 +376,7 @@ fn smoke_inspector(world: &mut World, frame: u32) {
             let now = player_snapshot(world).map(|s| s.1);
             info!("SMOKE INSPECTOR EDIT RESULT: Player.speed {start:?} -> {now:?}");
             match (start, now) {
-                (Some(a), Some(b)) if b.is_finite() && b != a => {
+                (Some(a), Some(b)) if inspector_verdict(a, b) => {
                     finish(
                         world,
                         true,
@@ -464,6 +488,7 @@ mod tests {
             parse_smoke_mode(Some("toggles")),
             Ok(Some(SmokeMode::Toggles))
         );
+        assert_eq!(parse_smoke_mode(Some("fail")), Ok(Some(SmokeMode::Fail)));
         for bad in ["", "0", "true", "Inspector", "toggle", " 1"] {
             assert!(
                 parse_smoke_mode(Some(bad)).is_err(),
@@ -491,5 +516,28 @@ mod tests {
         assert!(move_verdict(travel(4.0), 4.0, 0.75).is_err());
         assert!(move_verdict(Vec3::new(0.5, 0.0, -3.0), 4.0, 0.75).is_err());
         assert!(move_verdict(Vec3::ZERO, 4.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn move_verdict_rejects_vertical_drift_zero_speed_and_non_finite_values() {
+        let ahead = Vec3::new(0.0, 0.0, -3.0);
+        assert!(move_verdict(Vec3::new(0.0, 0.5, -3.0), 4.0, 0.75).is_err());
+        assert!(move_verdict(Vec3::ZERO, 0.0, 0.75).is_err());
+        assert!(move_verdict(Vec3::new(0.0, 0.0, 3.0), -4.0, 0.75).is_err());
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(move_verdict(Vec3::new(bad, 0.0, -3.0), 4.0, 0.75).is_err());
+            assert!(move_verdict(Vec3::new(0.0, 0.0, bad), 4.0, 0.75).is_err());
+            assert!(move_verdict(ahead, bad, 0.75).is_err());
+            assert!(move_verdict(ahead, 4.0, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn inspector_verdict_needs_the_typed_digit() {
+        assert!(inspector_verdict(4.0, 94.0));
+        assert!(inspector_verdict(4.0, 49.0));
+        for after in [4.0, 0.0, 5.0, -9.0, f32::NAN, f32::INFINITY] {
+            assert!(!inspector_verdict(4.0, after), "{after}");
+        }
     }
 }

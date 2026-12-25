@@ -101,6 +101,10 @@ There is deliberately no `just`/`make` layer; the entry points are `cargo` alias
   `.local-ci/.../target/<env-key>`), so they do not contend for the same lock.
 - `gdb` prints an "auto-load safe path" notice for `libstdc++` pretty printers; it is harmless. Do not
   add `set auto-load safe-path /`.
+- `BEVY_GAME_SMOKE` runs exit 0 on a pass and 1 on a failure. The test of the failing exit needs a display, so
+  it is ignored by default: `cargo test --features dev -- --ignored`, preferably on a throwaway compositor.
+- Exiting within the first few frames can segfault (seen 1 run in 6): a background thread is still compiling
+  pipelines, inside the Vulkan validation layer, while the app tears down.
 - A debugger starts the binary without Cargo, so Bevy looks for `assets/` beside the executable and
   finds nothing. `.zed/debug.json` therefore launches through `/usr/bin/env BEVY_ASSET_ROOT=...`. Do not
   use its `env` key: GDB's debug adapter then clears the whole environment, including `WAYLAND_DISPLAY`.

@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bevy_game::GamePlugin;
 
-fn main() {
+fn main() -> AppExit {
     #[cfg(feature = "dev")]
     bevy_game::dev::preflight_smoke_env();
     App::new()
@@ -13,5 +13,5 @@ fn main() {
             ..default()
         }))
         .add_plugins(GamePlugin)
-        .run();
+        .run()
 }
